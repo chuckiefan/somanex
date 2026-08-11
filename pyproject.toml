@@ -1,0 +1,111 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "somanex"
+version = "0.0.1"
+description = "Local-first personal health and exercise data analysis, exposed to LLMs via MCP."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+authors = [{ name = "chuckiefan" }]
+keywords = ["mcp", "health", "fitness", "sleep", "cpap", "fit", "strava"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+
+# Core runtime dependencies — kept minimal for the MCP server + CLI shell.
+# Source-specific parsers (fitdecode) and serialization (msgpack) are pulled
+# in here because the Store and ingest layers depend on them at runtime.
+dependencies = [
+    "mcp>=2.0.0",
+    "typer>=0.12.0",
+    "msgpack>=1.0.0",
+    "fitdecode>=0.3.0",
+]
+
+[project.optional-dependencies]
+# OCR for 薄荷健康 / Boohee body-measurement images. Kept optional because
+# the engine choice is still open (Vision API vs local PaddleOCR, etc.).
+ocr = []
+
+[project.scripts]
+somanex = "somanex.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/chuckiefan/somanex"
+Repository = "https://github.com/chuckiefan/somanex"
+Issues = "https://github.com/chuckiefan/somanex/issues"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.6.0",
+    "mypy>=1.11.0",
+    "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
+]
+
+# --------------------------------------------------------------------------- #
+# Tooling
+# --------------------------------------------------------------------------- #
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/somanex"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "B",    # bugbear
+    "UP",   # pyupgrade
+    "SIM",  # simplify
+    "RUF",  # ruff-specific
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["somanex"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_return_any = false
+no_implicit_optional = true
+files = ["src/somanex"]
+
+[[tool.mypy.overrides]]
+# Loosen checks on third-party libs that ship no stubs.
+module = ["fitdecode.*", "msgpack.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=src/somanex --cov-report=term-missing"
+
+[tool.coverage.run]
+branch = true
+source = ["src/somanex"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false

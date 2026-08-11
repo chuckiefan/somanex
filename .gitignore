@@ -1,0 +1,48 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+build/
+dist/
+.eggs/
+*.whl
+*.so
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+.python-version
+
+# --- Type checkers / linters cache ---
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.tox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# --- IDE / editor ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# --- somanex workspaces (NEVER commit health data) ---
+# A workspace is the current directory by convention (ADR-0003).
+# These patterns guard against accidental commits of real health data,
+# the SQLite store, and local config.
+somanex.toml
+somanex.db
+somanex.db-wal
+somanex.db-shm
+sources/
+logs/
+*.fit
+*.FIT
