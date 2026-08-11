@@ -14,7 +14,8 @@ dist/
 .venv/
 venv/
 env/
-.python-version
+# NOTE: .python-version IS committed on purpose — it pins the Python version
+# (3.11) for all contributors and CI. Do not ignore it.
 
 # --- Type checkers / linters cache ---
 .mypy_cache/
@@ -46,3 +47,16 @@ sources/
 logs/
 *.fit
 *.FIT
+# --- code-review-graph (personal dev tool, NOT project deliverable) ---
+# code-review-graph is a contributor's local code-analysis assistant. Its
+# configs contain machine-specific absolute paths and target a specific LLM
+# client (Claude Code). They are not needed to build, run, or test somanex,
+# so they stay out of the repo. Contributors who want the tool install it
+# themselves via `uvx code-review-graph install`.
+#
+# Project-wide development norms live in AGENTS.md (the single source of
+# truth, readable by both ZCode and Claude Code).
+.code-review-graph/
+.mcp.json
+.claude/
+CLAUDE.md
