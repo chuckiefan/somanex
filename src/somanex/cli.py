@@ -44,10 +44,24 @@ def ingest(
 ) -> None:
     """Archive and parse a Source File into the Store (idempotent via SHA256).
 
-    See ADR-0001. Re-ingesting the same file is a no-op unless ``--force``
-    is given (TODO).
+    See ADR-0001. Re-ingesting the same file is a no-op (SHA256 dedup).
     """
-    raise NotImplementedError
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+
+    from somanex.ingest.dispatch import dispatch
+    from somanex.store.db import apply_migrations, connect
+
+    workspace = Path.cwd()
+    conn = connect(workspace)
+    apply_migrations(conn)
+    # Workspace timezone: read from somanex.toml if present; default UTC.
+    # (TODO: parse somanex.toml once `init` is implemented; for now UTC.)
+    local_tz = ZoneInfo("UTC")
+    n = dispatch(Path(path), conn, workspace, local_tz)
+    conn.commit()
+    conn.close()
+    typer.echo(f"Ingested {n} session(s).")
 
 
 @app.command()

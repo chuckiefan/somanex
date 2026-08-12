@@ -364,3 +364,49 @@ def test_ingest_file_local_date_in_workspace_tz(tmp_path: Path) -> None:
     conn.commit()
     row = conn.execute("SELECT local_date FROM heart_rate_sessions").fetchone()
     assert row["local_date"] == "2026-08-12"
+
+
+# --- dispatch: routing single CSV + heart dir walk (Task 7) ----------------- #
+
+from somanex.ingest.dispatch import dispatch  # noqa: E402
+
+
+def test_dispatch_routes_single_heart_csv(tmp_path: Path) -> None:
+    ws, conn = _workspace(tmp_path)
+    p = tmp_path / "x.csv"
+    make_heartwatch_csv(p, [("2026-08-11 22:00:00 +08:00", 60, "睡眠")])
+    n = dispatch(p, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+    assert n == 1
+    assert conn.execute("SELECT COUNT(*) AS c FROM heart_rate_sessions").fetchone()["c"] == 1
+
+
+def test_dispatch_walks_heart_directory(tmp_path: Path) -> None:
+    ws, conn = _workspace(tmp_path)
+    heart_dir = tmp_path / "heart"
+    heart_dir.mkdir()
+    make_heartwatch_csv(
+        heart_dir / "a.csv",
+        [("2026-08-11 22:00:00 +08:00", 60, "睡眠")],
+    )
+    make_heartwatch_csv(
+        heart_dir / "b.csv",
+        [("2026-08-12 06:00:00 +08:00", 72, "静息")],
+    )
+    n = dispatch(heart_dir, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+    assert n == 2  # two separate sessions (the two timestamps are > 15 min apart)
+
+
+def test_dispatch_ignores_non_csv_in_heart_dir(tmp_path: Path) -> None:
+    ws, conn = _workspace(tmp_path)
+    heart_dir = tmp_path / "heart"
+    heart_dir.mkdir()
+    (heart_dir / "notes.txt").write_text("not a csv")
+    make_heartwatch_csv(
+        heart_dir / "a.csv",
+        [("2026-08-11 22:00:00 +08:00", 60, "睡眠")],
+    )
+    n = dispatch(heart_dir, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+    assert n == 1
