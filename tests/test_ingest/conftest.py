@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import csv
-from datetime import datetime
+import struct
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import fitdecode
+from fitdecode.utils import compute_crc
 
 from somanex.ingest._fit_frames import build_data_message
 
@@ -187,3 +189,162 @@ def make_session_msg(
         **aggregates,
     }
     return build_data_message("session", values)
+
+
+# ---------------------------------------------------------------------------
+# FIT (.fit) on-disk binary writer
+#
+# ``fitdecode`` is read-only, so the ONE end-to-end integration test cannot
+# reuse the in-memory ``build_data_message`` helpers above — it must drive
+# ``fitdecode.FitReader`` against real (synthetic) FIT bytes on disk. This
+# helper hand-assembles the minimum binary that fitdecode accepts: a 14-byte
+# file header (with header CRC), a ``file_id`` definition + data message, a
+# ``record`` definition + N data messages, and a 2-byte file CRC footer.
+# (ADR-0009).
+#
+# NOTE: This is the riskiest helper in the suite. The byte layout must match
+# what ``FitReader`` expects exactly (see fitdecode/reader.py). If a fitdecode
+# upgrade breaks it, mark the integration test ``xfail`` rather than rewriting
+# it — the in-memory unit tests cover the parsing logic.
+# ---------------------------------------------------------------------------
+
+# FIT timestamps are seconds since 1989-12-31 00:00:00 UTC.
+_FIT_EPOCH = datetime(1989, 12, 31, 0, 0, 0, tzinfo=UTC)
+
+
+def write_minimal_fit_file(
+    path: Path,
+    *,
+    records: list[dict[str, Any]],
+    manufacturer: int = 0,
+) -> None:
+    """Write a minimal valid FIT file with ``file_id`` + ``record`` messages.
+
+    ``records`` is a list of dicts whose keys are FIT record field names
+    (``heart_rate``, ``position_lat``, ``position_long``, ``speed``,
+    ``enhanced_speed``, ``cadence``); position fields are in **degrees** and
+    converted to semicircles here, speed fields are in m/s and scaled by 1000.
+    Each record gets a 1-second-spaced timestamp; the first record starts at
+    2026-08-12T10:00:00 UTC. ``manufacturer`` is written into the ``file_id``
+    message (0 = unknown → ingest treats it as the ``apple_watch`` fallback).
+
+    The file is hand-assembled: a 14-byte header (size, protocol/profile
+    version, body size, ``.FIT`` magic, 2-byte header CRC), a ``file_id``
+    definition + data message, a ``record`` definition + one data message per
+    record, then a 2-byte file CRC footer. Both CRCs are computed with
+    fitdecode's ``compute_crc`` so the file passes the reader's CRC check
+    without warnings. This is the minimum needed to drive
+    ``fitdecode.FitReader`` end-to-end against bytes on disk.
+    """
+    if not records:
+        raise ValueError("write_minimal_fit_file requires at least one record")
+
+    def _ts_s(i: int) -> int:
+        dt = datetime(2026, 8, 12, 10, 0, 0, tzinfo=UTC) + timedelta(seconds=i)
+        return int((dt - _FIT_EPOCH).total_seconds())
+
+    def _deg_to_semi(deg: float) -> int:
+        # round() on a float returns int in py3; no int() wrap (RUF046).
+        return round(deg * (2**31) / 180.0)
+
+    # --- Assemble the body (definition + data messages) ---------------------
+    data = bytearray()
+
+    # file_id definition message (global mesg num 0), local mesg 0.
+    # Fields: manufacturer (def_num 1, uint16) + time_created (def_num 4, uint32).
+    # NOTE: in fitdecode's profile, file_id def_num 1 is ``manufacturer`` and
+    # def_num 2 is ``product`` — the ingest layer's detect_device_class reads
+    # ``manufacturer`` by name, so we must declare def_num 1 here.
+    data += bytes(
+        [
+            64,  # definition frame header: bit 6 set, local mesg 0
+            0,
+            0,  # reserved + arch (0 = little-endian)
+            0,
+            0,  # global mesg num 0 (file_id), little-endian
+            2,  # 2 fields follow
+            1,
+            2,
+            0x84,  # manufacturer: def_num 1, size 2, base type uint16
+            4,
+            4,
+            0x86,  # time_created: def_num 4, size 4, base type uint32
+        ]
+    )
+    # file_id data: 1-byte data header + manufacturer (uint16) + time_created (uint32)
+    data += bytes([0]) + struct.pack("<HI", manufacturer, _ts_s(0))
+
+    # Build the record definition based on which fields the first record has.
+    # Always include timestamp (def_num 253, uint32); other fields are optional.
+    sample = records[0]
+    field_specs: list[tuple[int, int, int]] = [(253, 4, 0x86)]  # timestamp
+    if "heart_rate" in sample:
+        field_specs.append((3, 1, 0x02))  # heart_rate uint8
+    if "position_lat" in sample:
+        field_specs.append((0, 4, 0x85))  # position_lat sint32
+    if "position_long" in sample:
+        field_specs.append((1, 4, 0x85))  # position_long sint32
+    if "enhanced_speed" in sample:
+        field_specs.append((73, 4, 0x86))  # enhanced_speed uint32 (preferred)
+    elif "speed" in sample:
+        field_specs.append((6, 2, 0x84))  # speed uint16
+    if "cadence" in sample:
+        field_specs.append((5, 1, 0x02))  # cadence uint8
+
+    # record definition: header + reserved + arch + mesg num 20 + count + fields
+    record_def = bytearray([64, 0, 0, 20, 0, len(field_specs)])
+    for def_num, size, base_type in field_specs:
+        record_def += bytes([def_num, size, base_type])
+    data += bytes(record_def)
+
+    # One record data message per record. Each field is packed in def order.
+    for i, rec in enumerate(records):
+        row = bytearray([0])  # data frame header, local mesg 0
+        for def_num, _size, _base_type in field_specs:
+            if def_num == 253:
+                row += struct.pack("<I", _ts_s(i))
+            elif def_num == 3:
+                row += struct.pack("<B", int(rec.get("heart_rate", 0)))
+            elif def_num == 0:
+                row += struct.pack("<i", _deg_to_semi(rec["position_lat"]))
+            elif def_num == 1:
+                row += struct.pack("<i", _deg_to_semi(rec["position_long"]))
+            elif def_num == 73:  # enhanced_speed: m/s scaled by 1000
+                val = float(rec.get("enhanced_speed", 0))
+                row += struct.pack("<I", round(val * 1000))
+            elif def_num == 6:  # speed: m/s scaled by 1000
+                val = float(rec.get("speed", 0))
+                row += struct.pack("<H", round(val * 1000))
+            elif def_num == 5:
+                row += struct.pack("<B", int(rec.get("cadence", 0)))
+        data += bytes(row)
+
+    # --- 14-byte FIT file header -------------------------------------------
+    # fitdecode's reader parses the header as ``<2BHI4s`` (12 bytes) then reads
+    # ``header_size - 12`` extra bytes as the header CRC. So header_size MUST be
+    # 14 (not 12) or those 2 CRC bytes would be misread as the first record.
+    body = bytes(data)
+    header_size = 14
+    protocol_version = 0x10  # protocol 1.0
+    profile_version = 2140  # arbitrary recent; fitdecode is tolerant
+    base_header = bytearray(
+        [
+            header_size,
+            protocol_version,
+            profile_version & 0xFF,
+            (profile_version >> 8) & 0xFF,
+        ]
+    )
+    base_header += struct.pack("<I", len(body))  # bytes 4-7: body size
+    base_header += b".FIT"  # bytes 8-11: magic
+    header_crc = compute_crc(bytes(base_header))  # CRC over the 12 base bytes
+    full_header = bytes(base_header) + struct.pack("<H", header_crc)
+
+    # File CRC footer: CRC is computed over the header + body (everything
+    # except the 2-byte footer itself), matching fitdecode's running CRC.
+    footer_crc = compute_crc(full_header + body)
+
+    with path.open("wb") as f:
+        f.write(full_header)
+        f.write(body)
+        f.write(struct.pack("<H", footer_crc))

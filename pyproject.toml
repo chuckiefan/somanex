@@ -101,6 +101,9 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--cov=src/somanex --cov-report=term-missing"
+markers = [
+    "integration: end-to-end tests that touch real (synthetic) binary files on disk",
+]
 
 [tool.coverage.run]
 branch = true
