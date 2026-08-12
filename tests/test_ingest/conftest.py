@@ -348,3 +348,93 @@ def write_minimal_fit_file(
         f.write(full_header)
         f.write(body)
         f.write(struct.pack("<H", footer_crc))
+
+
+# ---------------------------------------------------------------------------
+# EDF+D (EVE) synthetic byte generator
+#
+# ResMed AirSense EVE files are EDF+D (discontinuous) and refused by
+# ``pyedflib`` (ADR-0010). The TAL parser in ``ingest/_edf.py`` is hand-written
+# against the EDF+ spec, so tests construct synthetic EDF+D bytes with a known
+# TAL payload rather than shipping a real (private) ResMed file.
+# ---------------------------------------------------------------------------
+
+
+def _pad(s: str, n: int) -> bytes:
+    """ASCII-encode and right-pad with spaces to length n."""
+    b = s.encode("ascii", errors="replace")
+    return b[:n].ljust(n, b" ")
+
+
+def write_synthetic_eve_edf(
+    path: Path,
+    *,
+    start_dd_mm_yy: str = "11.08.26",
+    start_hh_mm_ss: str = "12.00.04",
+    events: list[tuple[int, int, str]] | None = None,
+) -> None:
+    """Write a minimal EDF+D file whose data region carries TAL annotations.
+
+    Each event is ``(onset_s, duration_s, text)``. The file has 2 signal
+    channels (EDF Annotations + a dummy), making the header
+    ``256 + 2*256 = 768`` bytes, matching the real ResMed EVE layout. The
+    global header's ``reserved`` field (bytes 192-236) carries ``EDF+D`` so
+    ``parse_edf_plus_annotations`` accepts it.
+    """
+    events = events or []
+    num_signals = 2
+    header_bytes = 256 + num_signals * 256
+
+    # Build TAL data records. One datarecord per event, each prefixed with
+    # "+0\x14" (onset 0 within the datarecord) then "+<onset>.<dur>.<text>\x14".
+    # A leading record carries the EDF+D "Recording starts" annotation, which
+    # the parser must ignore (it is not a recognized apnea event).
+    records: list[bytes] = [b"+0\x14\x00Recording starts\x14\x00"]
+    for onset, dur, text in events:
+        tal = f"+{onset}.{dur}.{text}".encode("ascii")
+        records.append(b"+0\x14\x00" + tal + b"\x14\x00")
+
+    # EDF+D uses duration 0.00 per datarecord; num_records = len(records).
+    num_records = len(records)
+    dur_per_record = "0.00    "
+
+    main_header = (
+        _pad("0", 8)  # version
+        + _pad("X X X X EVE TEST", 80)  # patient
+        + _pad("Startdate TEST", 80)  # recording
+        + _pad(start_dd_mm_yy, 8)  # startdate dd.mm.yy
+        + _pad(start_hh_mm_ss, 8)  # starttime hh.mm.ss
+        + _pad(str(header_bytes), 8)  # header bytes
+        + _pad("EDF+D", 44)  # reserved (continuity marker)
+        + _pad(str(num_records), 8)  # num datarecords
+        + _pad(dur_per_record, 8)  # duration per record
+        + _pad(str(num_signals), 4)  # num signals
+    )
+    assert len(main_header) == 256, len(main_header)
+
+    # Two signal headers (256 bytes each). First is the EDF Annotations channel.
+    # Per-signal field widths follow the EDF spec (verified against pyedflib's
+    # _debug_parse_header): label 16 / transducer 80 / dimension 8 / phys_min 8 /
+    # phys_max 8 / dig_min 8 / dig_max 8 / prefilter 80 / n_samples 8 / reserved 32.
+    sig_hdr_0 = (
+        _pad("EDF Annotations", 16)
+        + _pad("", 80)  # transducer
+        + _pad("", 8)  # dimension
+        + _pad("", 8)
+        + _pad("", 8)  # phys min/max
+        + _pad("", 8)
+        + _pad("", 8)  # dig min/max
+        + _pad("", 80)  # prefilter
+        + _pad("1", 8)  # samples per datarecord
+        + _pad("", 32)  # reserved
+    )
+    sig_hdr_1 = _pad("Dummy", 16) + _pad("", 240)
+    assert len(sig_hdr_0) == 256
+    assert len(sig_hdr_1) == 256
+
+    with path.open("wb") as f:
+        f.write(main_header)
+        f.write(sig_hdr_0)
+        f.write(sig_hdr_1)
+        for rec in records:
+            f.write(rec)
