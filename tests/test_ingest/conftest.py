@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import csv
+from datetime import datetime
 from pathlib import Path
+from typing import Any
+
+import fitdecode
+
+from somanex.ingest._fit_frames import build_data_message
 
 
 def _bool_csv(v: bool) -> str:
@@ -130,3 +136,54 @@ def write_synthetic_autosleep_csv(
             # Fill missing keys with "" so DictWriter doesn't raise.
             full = {h: row.get(h, "") for h in hdrs}
             writer.writerow(full)
+
+
+# ---------------------------------------------------------------------------
+# FIT (.fit) in-memory message builders
+#
+# ``fitdecode`` is read-only (no writer), so Activity tests construct
+# ``FitDataMessage`` objects in memory via ``build_data_message``. These helpers
+# wrap the common message shapes (file_id / record / session) used across the
+# Activity ingest tests (ADR-0009). Position fields are taken in **degrees**
+# and converted to semicircles internally so tests read naturally.
+# ---------------------------------------------------------------------------
+
+
+def make_file_id_msg(manufacturer: str, time_created: datetime) -> fitdecode.FitDataMessage:
+    """Build a ``file_id`` message with the given manufacturer and creation time."""
+    return build_data_message(
+        "file_id", {"manufacturer": manufacturer, "time_created": time_created}
+    )
+
+
+def make_record_msg(timestamp: datetime, **fields: Any) -> fitdecode.FitDataMessage:
+    """Build a ``record`` message. Position fields are in **degrees**.
+
+    Omitted fields are simply absent (like a real FIT record that omits a
+    sensor reading). Common keys: ``heart_rate``, ``position_lat``,
+    ``position_long``, ``speed``, ``enhanced_speed``, ``altitude``,
+    ``enhanced_altitude``, ``cadence``, ``temperature``, ``grade``,
+    ``distance``, ``gps_accuracy``.
+    """
+    values: dict[str, Any] = {"timestamp": timestamp, **fields}
+    return build_data_message("record", values)
+
+
+def make_session_msg(
+    sport: str, start_time: datetime, **aggregates: Any
+) -> fitdecode.FitDataMessage:
+    """Build a ``session`` message. Aggregate keys are FIT field names.
+
+    Common keys: ``total_ascent``, ``total_descent``, ``total_calories``,
+    ``avg_heart_rate``, ``max_heart_rate``, ``avg_speed``,
+    ``enhanced_avg_speed``, ``max_speed``, ``enhanced_max_speed``,
+    ``total_moving_time``, ``avg_cadence``, ``max_cadence``,
+    ``total_elapsed_time``, ``total_distance``.
+    """
+    values: dict[str, Any] = {
+        "sport": sport,
+        "start_time": start_time,
+        "timestamp": start_time,
+        **aggregates,
+    }
+    return build_data_message("session", values)
