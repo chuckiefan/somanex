@@ -47,6 +47,21 @@ sources/
 logs/
 *.fit
 *.FIT
+
+# --- sample_datas/ (real exports for dev-time format analysis) ---
+# Dev-only drop zone for real health data exports used to drive ingest
+# development. NEVER commit real health data — the patterns below ignore
+# ALL contents under sample_datas/ (both at the root and inside subdirs)
+# except the directory skeleton (.gitkeep) and the bilingual README files,
+# so the empty structure is tracked but real data never is.
+#
+# READMEs ship in English + Chinese per CONTEXT.md "Documentation languages".
+sample_datas/*
+sample_datas/*/*
+!sample_datas/*/
+!sample_datas/*/\.gitkeep
+!sample_datas/README.md
+!sample_datas/README.zh-CN.md
 # --- code-review-graph (personal dev tool, NOT project deliverable) ---
 # code-review-graph is a contributor's local code-analysis assistant. Its
 # configs contain machine-specific absolute paths and target a specific LLM

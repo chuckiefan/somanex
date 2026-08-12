@@ -8,15 +8,15 @@ insights, CPAP titration guidance, and more.
 ## Language
 
 **Activity**:
-A single recorded exercise session from a bike computer or Strava export (ride, run, walk), originally captured as a `.fit` file. One Activity produces one or more Streams.
+A single recorded exercise session from a `.fit` file — ride, run, or hike/walk. In this workspace, Activities come from two device classes: Apple Watch (exported via Strava, sports: cycling / running / walking, no external sensors) and Magene C606Pro bike computer (cycling only, with cadence / temperature / grade sensors). One Activity produces one or more Streams. One `.fit` file = one Activity (1:1); there is no cross-file overlap.
 _Avoid_: workout, session, record, exercise
 
 **Stream**:
-A single high-frequency channel of measurements sampled over the duration of an Activity (e.g. GPS track, power, heart rate, cadence). Streams are the raw material for analysis.
+A single high-frequency channel of measurements sampled over the duration of an Activity (e.g. GPS track, heart rate, speed, altitude, cadence, temperature, grade). Each Stream is stored as a MessagePack BLOB of `(timestamp, value)` samples under `streams.blob`, with a parallel `stream_summaries` row for fast queries. GPS is stored as one Stream with `(ts, lat, lon)` tuples, not split into separate lat/lon streams. Per-record *power* is absent from both observed device classes (Magene aggregates power at the lap level only, not in records), so `power` is not a current Stream field — it would be added if a future device records per-second power.
 _Avoid_: channel, series, signal, track
 
 **Sleep Session**:
-One night's sleep as exported from AutoSleep, comprising timing, stages, and quality metrics.
+One night's sleep as exported from AutoSleep's History CSV, comprising timing (bedtime / wake time), nightly aggregate metrics (efficiency, REM / deep-sleep duration, sleeping / waking heart rate, HRV, SpO₂, respiration rate), and provenance. A *night-level summary* — one row per night — not a stage-by-stage sequence. The raw actigraphy signal and per-stage intervals are not in this export; if needed they'd be a separate future ingest path.
 _Avoid_: night, sleep record, sleep entry
 
 **CPAP Session**:
@@ -26,6 +26,10 @@ _Avoid_: breathing session, machine record
 **Body Measurement**:
 A point-in-time measurement of body composition / dimensions (weight, body fat, circumference), originally exported from 薄荷健康 (Boohee) as images and requiring OCR to become structured.
 _Avoid_: body stat, measurement, metric
+
+**Heart Rate Sample**:
+A point-in-time heart rate reading from continuous Apple Watch monitoring, exported via HeartWatch, *not* tied to any Activity. Covers daily-wear resting heart rate, sleep-period heart rate, and other ambulatory readings. Distinct from the `heart_rate` Stream embedded in a `.fit` Activity (which is recorded by the bike computer from a chest strap / AW during exercise).
+_Avoid_: heart rate record, HR point, heart data
 
 **Source File**:
 The original imported artifact on disk (`.fit`, `.json`, image) kept verbatim for re-parsing and migration. Source Files are never mutated after ingest.
