@@ -24,8 +24,10 @@ store, then exposes it to LLM clients (ZCode today; Codex / Claude Desktop
 planned) through the Model Context Protocol. Local-first: data never leaves the
 user's machine. Apache 2.0.
 
-**Status: pre-alpha.** Only the Store layer (`store/db.py`, migration runner) is
-implemented; everything else is a documented stub.
+**Status: pre-alpha.** The Store layer (`store/db.py`, migration runner) and the
+Heart Rate Sample ingest layer (`ingest/heart.py`, `ingest/_archive.py`,
+`ingest/dispatch.py`) are implemented; other sources (Sleep, Activity, CPAP,
+Body/OCR) and the `analyze`/`query`/`mcp` layers remain documented stubs.
 
 ## Commands
 
