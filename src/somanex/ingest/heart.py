@@ -11,12 +11,16 @@ is many-to-many (Decision S4).
 from __future__ import annotations
 
 import csv
+import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import msgpack
+
+from somanex.ingest._archive import archive_source_file, register_source_file, sha256_of
 
 # Empirical threshold (ADR-0006 Context): 95% of real inter-sample gaps are
 # under 15 min; > 15 min separates "wearing" from "charging/off-wrist".
@@ -170,3 +174,150 @@ def encode_session_blob(session: HeartSession) -> SessionBlob:
         bpm_min=float(min(bpms)) if count else None,
         bpm_max=float(max(bpms)) if count else None,
     )
+
+
+def _local_date(started_utc: datetime, local_tz: ZoneInfo) -> str:
+    """Workspace-local ``YYYY-MM-DD`` derived from a UTC ``started_at`` (ADR-0006)."""
+    return started_utc.astimezone(local_tz).strftime("%Y-%m-%d")
+
+
+def _load_overlapping_samples(
+    conn: sqlite3.Connection, min_ts: datetime, max_ts: datetime
+) -> dict[str, HeartSample]:
+    """Return ``{ts_iso: HeartSample}`` for every existing session overlapping
+    the ``[min_ts, max_ts]`` span. Decodes BLOBs lazily.
+    """
+    min_iso = _fmt_utc_iso(min_ts)
+    max_iso = _fmt_utc_iso(max_ts)
+    # Sessions whose [started_at, ended_at] intersects [min_iso, max_iso].
+    rows = conn.execute(
+        "SELECT blob FROM heart_rate_sessions WHERE started_at <= ? AND ended_at >= ?",
+        (max_iso, min_iso),
+    ).fetchall()
+    out: dict[str, HeartSample] = {}
+    for r in rows:
+        for ts_iso, bpm, category in msgpack.unpackb(r["blob"], raw=False):
+            # ts_iso is already a UTC ISO string; round-trip back to an aware
+            # datetime for HeartSample.
+            dt = datetime.strptime(ts_iso, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+            out[ts_iso] = HeartSample(ts_utc=dt, bpm=int(bpm), category=str(category))
+    return out
+
+
+def _dedup_last_write_wins(
+    existing: dict[str, HeartSample], incoming: list[HeartSample]
+) -> dict[str, HeartSample]:
+    """Merge existing samples with incoming; incoming wins on timestamp clash."""
+    merged = dict(existing)
+    for s in incoming:
+        merged[_fmt_utc_iso(s.ts_utc)] = s
+    return merged
+
+
+def _upsert_session(
+    conn: sqlite3.Connection,
+    session: HeartSession,
+    blob: SessionBlob,
+    local_tz: ZoneInfo,
+) -> int:
+    """UPSERT one session row keyed by ``started_at``; return its id.
+
+    Identity is the earliest-sample instant (ADR-0006 ambiguity resolution in
+    the plan: ``started_at`` is UNIQUE). On conflict we refresh the columns a
+    re-segment can change; ``ingested_at`` lives on ``source_files``, not here.
+    """
+    conn.execute(
+        "INSERT INTO heart_rate_sessions "
+        "(started_at, ended_at, local_date, blob, sample_count, "
+        " bpm_mean, bpm_min, bpm_max) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(started_at) DO UPDATE SET "
+        " ended_at = excluded.ended_at, local_date = excluded.local_date, "
+        " blob = excluded.blob, sample_count = excluded.sample_count, "
+        " bpm_mean = excluded.bpm_mean, bpm_min = excluded.bpm_min, "
+        " bpm_max = excluded.bpm_max",
+        (
+            _fmt_utc_iso(session.started_at),
+            _fmt_utc_iso(session.ended_at),
+            _local_date(session.started_at, local_tz),
+            blob.blob,
+            blob.sample_count,
+            blob.bpm_mean,
+            blob.bpm_min,
+            blob.bpm_max,
+        ),
+    )
+    row = conn.execute(
+        "SELECT id FROM heart_rate_sessions WHERE started_at = ?",
+        (_fmt_utc_iso(session.started_at),),
+    ).fetchone()
+    assert row is not None  # we just inserted it
+    return int(row["id"])
+
+
+def _upsert_provenance(
+    conn: sqlite3.Connection,
+    session_id: int,
+    source_file_id: int,
+    sample_count: int,
+) -> None:
+    """Link a session to a source file with its per-file sample contribution.
+
+    Uses ``ON CONFLICT DO UPDATE`` so a re-ingest refreshes ``sample_count``
+    (the count can shift when cross-file dedup moves samples between files).
+    See Global Constraints.
+    """
+    conn.execute(
+        "INSERT INTO heart_rate_session_sources "
+        "(session_id, source_file_id, sample_count) VALUES (?, ?, ?) "
+        "ON CONFLICT(session_id, source_file_id) DO UPDATE SET "
+        " sample_count = excluded.sample_count",
+        (session_id, source_file_id, sample_count),
+    )
+
+
+def ingest_file(path: Path, conn: sqlite3.Connection, workspace: Path, local_tz: ZoneInfo) -> int:
+    """Ingest one HeartWatch CSV; return the number of sessions written/updated.
+
+    Returns 0 (and writes nothing) if the file's SHA256 is already registered
+    (file-level idempotency, ADR-0001). The caller owns ``conn`` and is
+    responsible for committing the transaction.
+    """
+    digest = sha256_of(path)
+    # File-level dedup short-circuit BEFORE archiving/registration.
+    existing = conn.execute("SELECT id FROM source_files WHERE sha256 = ?", (digest,)).fetchone()
+    if existing is not None:
+        return 0
+
+    new_samples = parse_heartwatch_csv(path)
+    if new_samples:
+        earliest = min(s.ts_utc for s in new_samples)
+    else:
+        # Nothing parseable; archive under the epoch so we don't re-read it.
+        earliest = datetime(1970, 1, 1, tzinfo=UTC)
+
+    archive_rel = archive_source_file(path, workspace, "heart", earliest)
+    source_file_id, _was_new = register_source_file(conn, "heart", archive_rel, digest)
+
+    if not new_samples:
+        return 0
+
+    # Cross-file dedup: load overlapping existing samples, merge (last-write-wins).
+    min_ts = min(s.ts_utc for s in new_samples)
+    max_ts = max(s.ts_utc for s in new_samples)
+    existing_samples = _load_overlapping_samples(conn, min_ts, max_ts)
+    merged = _dedup_last_write_wins(existing_samples, new_samples)
+
+    # Re-segment the merged set; write each session + provenance.
+    incoming_ts_set = {_fmt_utc_iso(s.ts_utc) for s in new_samples}
+    sessions = segment_into_sessions(list(merged.values()))
+    written = 0
+    for session in sessions:
+        blob = encode_session_blob(session)
+        session_id = _upsert_session(conn, session, blob, local_tz)
+        # Count how many of THIS file's samples landed in this session.
+        kept = sum(1 for s in session.samples if _fmt_utc_iso(s.ts_utc) in incoming_ts_set)
+        if kept > 0:
+            _upsert_provenance(conn, session_id, source_file_id, kept)
+        written += 1
+    return written

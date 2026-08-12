@@ -218,3 +218,149 @@ def test_encode_blob_single_sample() -> None:
     assert out.bpm_max == 72
     decoded = msgpack.unpackb(out.blob, raw=False)
     assert len(decoded) == 1
+
+
+# --- ingest_file: cross-file dedup + Store write + provenance (Task 6) ----- #
+
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from somanex.ingest.heart import ingest_file  # noqa: E402
+from somanex.store.db import apply_migrations, connect  # noqa: E402
+
+
+def _workspace(tmp_path: Path):
+    ws = tmp_path / "ws"
+    (ws / "sources").mkdir(parents=True)
+    conn = connect(ws)
+    apply_migrations(conn)
+    return ws, conn
+
+
+def test_ingest_file_writes_one_session_row(tmp_path: Path) -> None:
+    ws, conn = _workspace(tmp_path)
+    p = tmp_path / "x.csv"
+    make_heartwatch_csv(
+        p,
+        [
+            ("2026-08-11 22:00:00 +08:00", 60, "睡眠"),
+            ("2026-08-11 22:05:00 +08:00", 62, "睡眠"),
+            ("2026-08-11 22:10:00 +08:00", 58, "睡眠"),
+        ],
+    )
+    n = ingest_file(p, conn, ws, ZoneInfo("Asia/Shanghai"))
+    conn.commit()
+    assert n == 1
+    row = conn.execute("SELECT * FROM heart_rate_sessions").fetchone()
+    assert row["sample_count"] == 3
+    assert row["bpm_min"] == 58
+    assert row["bpm_max"] == 62
+    # local_date derived from started_at in workspace tz (Asia/Shanghai).
+    # started_at UTC = 2026-08-11T14:00:00Z => +08:00 = 2026-08-11 22:00.
+    assert row["local_date"] == "2026-08-11"
+    assert row["started_at"] == "2026-08-11T14:00:00.000Z"
+
+
+def test_ingest_file_archives_and_registers_source(tmp_path: Path) -> None:
+    ws, conn = _workspace(tmp_path)
+    p = tmp_path / "HeartWatch-2026.csv"
+    make_heartwatch_csv(p, [("2026-08-11 22:00:00 +08:00", 60, "睡眠")])
+    ingest_file(p, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+    rows = conn.execute("SELECT source_type, path FROM source_files").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["source_type"] == "heart"
+    assert "sources/heart/2026/HeartWatch-2026.csv" in rows[0]["path"]
+    assert (ws / rows[0]["path"]).exists()
+
+
+def test_ingest_file_idempotent_on_rerun(tmp_path: Path) -> None:
+    ws, conn = _workspace(tmp_path)
+    p = tmp_path / "x.csv"
+    make_heartwatch_csv(p, [("2026-08-11 22:00:00 +08:00", 60, "睡眠")])
+    n1 = ingest_file(p, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+    n2 = ingest_file(p, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+    # Re-ingesting the same file: SHA256 dedup short-circuits at the file level.
+    assert n1 == 1
+    assert n2 == 0
+    rows = conn.execute("SELECT * FROM heart_rate_sessions").fetchall()
+    assert len(rows) == 1
+    sf = conn.execute("SELECT COUNT(*) AS n FROM source_files").fetchone()["n"]
+    assert sf == 1
+
+
+def test_ingest_file_cross_file_dedup_last_write_wins(tmp_path: Path) -> None:
+    ws, conn = _workspace(tmp_path)
+    # File A: timestamp T with bpm 60.
+    pa = tmp_path / "a.csv"
+    make_heartwatch_csv(pa, [("2026-08-11 22:00:00 +08:00", 60, "睡眠")])
+    ingest_file(pa, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+    # File B: same timestamp T, different bpm (75) — last-write-wins.
+    pb = tmp_path / "b.csv"
+    make_heartwatch_csv(pb, [("2026-08-11 22:00:00 +08:00", 75, "睡眠")])
+    ingest_file(pb, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+
+    rows = conn.execute("SELECT * FROM heart_rate_sessions").fetchall()
+    assert len(rows) == 1  # one session, one sample (deduped)
+    decoded = msgpack.unpackb(rows[0]["blob"], raw=False)
+    # The single deduped sample overwrote bpm 60 -> 75.
+    assert decoded == [["2026-08-11T14:00:00.000Z", 75, "睡眠"]]
+    assert rows[0]["bpm_mean"] == 75
+
+
+def test_ingest_file_provenance_records_per_file_contribution(tmp_path: Path) -> None:
+    ws, conn = _workspace(tmp_path)
+    # File A: two samples 10 min apart (one session).
+    pa = tmp_path / "a.csv"
+    make_heartwatch_csv(
+        pa,
+        [
+            ("2026-08-11 22:00:00 +08:00", 60, "睡眠"),
+            ("2026-08-11 22:10:00 +08:00", 62, "睡眠"),
+        ],
+    )
+    ingest_file(pa, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+    # File B: one new sample within the same session window.
+    pb = tmp_path / "b.csv"
+    make_heartwatch_csv(
+        pb,
+        [
+            ("2026-08-11 22:05:00 +08:00", 64, "睡眠"),
+        ],
+    )
+    ingest_file(pb, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+
+    session_id = conn.execute("SELECT id FROM heart_rate_sessions").fetchone()["id"]
+    prov = conn.execute(
+        "SELECT source_file_id, sample_count FROM heart_rate_session_sources "
+        "WHERE session_id = ? ORDER BY source_file_id",
+        (session_id,),
+    ).fetchall()
+    # Two provenance rows (one per source file), each with its own count.
+    assert len(prov) == 2
+    counts = {r["source_file_id"]: r["sample_count"] for r in prov}
+    # File a contributed 2 samples; file b contributed 1. Neither overlaps the
+    # other's timestamps here, so both counts reflect their full contribution.
+    assert sorted(counts.values()) == [1, 2]
+    # The session BLOB holds all 3 deduped samples.
+    blob = conn.execute(
+        "SELECT blob FROM heart_rate_sessions WHERE id = ?", (session_id,)
+    ).fetchone()["blob"]
+    assert len(msgpack.unpackb(blob, raw=False)) == 3
+
+
+def test_ingest_file_local_date_in_workspace_tz(tmp_path: Path) -> None:
+    # Sample at 2026-08-11 23:30 UTC => 2026-08-12 07:30 in Asia/Shanghai.
+    ws, conn = _workspace(tmp_path)
+    p = tmp_path / "x.csv"
+    # 2026-08-12 07:30:00 +08:00 == 2026-08-11 23:30:00 UTC
+    make_heartwatch_csv(p, [("2026-08-12 07:30:00 +08:00", 60, "静息")])
+    ingest_file(p, conn, ws, ZoneInfo("Asia/Shanghai"))
+    conn.commit()
+    row = conn.execute("SELECT local_date FROM heart_rate_sessions").fetchone()
+    assert row["local_date"] == "2026-08-12"
