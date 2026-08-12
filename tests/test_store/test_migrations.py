@@ -25,9 +25,14 @@ def test_apply_migrations_creates_schema(tmp_path: Path) -> None:
     conn = connect(cwd=tmp_path)
     apply_migrations(conn)
 
-    # The migrations tracker should record exactly one applied migration.
+    # The init migration must be among the applied migrations. We don't pin the
+    # full applied list here — later per-source migrations (0003+) from sibling
+    # plans must not re-break this test. The backbone-table checks below carry
+    # the real intent: the init migration applied and built the cross-source
+    # backbone.
     applied = conn.execute("SELECT id FROM schema_migrations").fetchall()
-    assert [row["id"] for row in applied] == ["0001"]
+    applied_ids = [row["id"] for row in applied]
+    assert "0001" in applied_ids
 
     # And the init migration should have created the cross-source backbone.
     tables = _table_names(conn)
@@ -40,12 +45,17 @@ def test_apply_migrations_creates_schema(tmp_path: Path) -> None:
 
 
 def test_apply_migrations_is_idempotent(tmp_path: Path) -> None:
-    # Re-running the runner on an already-migrated DB must be a no-op.
+    # Re-running the runner on an already-migrated DB must be a no-op: the
+    # second run applies nothing. We compare counts rather than pinning a
+    # total, so per-source migrations (0002+) from sibling plans don't
+    # re-break this test.
     conn = connect(cwd=tmp_path)
     apply_migrations(conn)
+    first = conn.execute("SELECT COUNT(*) AS n FROM schema_migrations").fetchone()["n"]
     apply_migrations(conn)  # second run must not error or duplicate rows
-    applied = conn.execute("SELECT COUNT(*) AS n FROM schema_migrations").fetchone()
-    assert applied["n"] == 1
+    second = conn.execute("SELECT COUNT(*) AS n FROM schema_migrations").fetchone()["n"]
+    assert first > 0
+    assert second == first
     conn.close()
 
 
