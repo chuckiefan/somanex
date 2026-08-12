@@ -369,3 +369,58 @@ def test_ingest_file_provenance_upsert_preserves_original_ingested_at(
     conn.commit()
     second = conn.execute("SELECT ingested_at FROM sleep_session_sources").fetchone()["ingested_at"]
     assert first == second
+
+
+def test_overlapping_exports_with_value_drift_collapse_to_one_night(
+    tmp_path: Path,
+) -> None:
+    """ADR-0008 §3 scenario: same night across 3 CSVs with drifting values.
+
+    A single-day export, a multi-day export, and a large-range export all cover
+    2026-08-11 with slightly different 深度睡眠 (deep sleep) values. After
+    ingesting all three, there is exactly one sleep_sessions row (last value
+    wins) and three provenance links.
+    """
+    workspace, conn = _workspace_and_conn(tmp_path)
+
+    single = tmp_path / "single.csv"
+    multi = tmp_path / "multi.csv"
+    large = tmp_path / "large.csv"
+    write_synthetic_autosleep_csv(
+        single, rows=[_one_night_row(**{"ISO8601": "2026-08-11", "深度睡眠": "01:10:00"})]
+    )
+    write_synthetic_autosleep_csv(
+        multi,
+        rows=[
+            _one_night_row(**{"ISO8601": "2026-08-10"}),
+            _one_night_row(**{"ISO8601": "2026-08-11", "深度睡眠": "01:13:00"}),
+        ],
+    )
+    write_synthetic_autosleep_csv(
+        large,
+        rows=[
+            _one_night_row(**{"ISO8601": "2026-08-09"}),
+            _one_night_row(**{"ISO8601": "2026-08-10"}),
+            _one_night_row(**{"ISO8601": "2026-08-11", "深度睡眠": "01:15:00"}),
+        ],
+    )
+
+    for p in (single, multi, large):
+        ingest_file(p, conn, workspace, LOCAL_TZ)
+    conn.commit()
+
+    # Exactly one row per night; 2026-08-11 carries the LAST-written deep value.
+    rows = conn.execute(
+        "SELECT night_id, deep_duration_s FROM sleep_sessions ORDER BY night_id"
+    ).fetchall()
+    assert [r["night_id"] for r in rows] == ["2026-08-09", "2026-08-10", "2026-08-11"]
+    aug11 = next(r for r in rows if r["night_id"] == "2026-08-11")
+    assert aug11["deep_duration_s"] == 75 * 60  # 01:15:00 (large.csv, last write)
+
+    # Provenance for 2026-08-11 links to all 3 contributing source files.
+    night = conn.execute("SELECT id FROM sleep_sessions WHERE night_id='2026-08-11'").fetchone()
+    prov = conn.execute(
+        "SELECT COUNT(*) AS n FROM sleep_session_sources WHERE session_id=?",
+        (night["id"],),
+    ).fetchone()["n"]
+    assert prov == 3
