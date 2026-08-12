@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 
 # Empirical threshold (ADR-0006 Context): 95% of real inter-sample gaps are
@@ -46,6 +47,53 @@ class HeartSample:
     ts_utc: datetime  # UTC-aware
     bpm: int
     category: str
+
+
+@dataclass(frozen=True)
+class HeartSession:
+    """One continuous-wear segment: samples with no gap > 15 min between them."""
+
+    started_at: datetime
+    ended_at: datetime
+    samples: list[HeartSample]
+
+
+def segment_into_sessions(samples: list[HeartSample]) -> list[HeartSession]:
+    """Sort samples by timestamp and split at gaps > ``SESSION_GAP_THRESHOLD_S``.
+
+    Sessions are NOT split by calendar day (ADR-0006 §1). Returns sessions in
+    ascending ``started_at`` order. Assumes timestamps are unique (the caller
+    deduplicates in Task 6); duplicates would be adjacent after sort and are
+    tolerated as zero-gap neighbors.
+    """
+    if not samples:
+        return []
+
+    ordered = sorted(samples, key=lambda s: s.ts_utc)
+    sessions: list[HeartSession] = []
+    current: list[HeartSample] = [ordered[0]]
+
+    for prev, cur in pairwise(ordered):
+        gap = (cur.ts_utc - prev.ts_utc).total_seconds()
+        if gap > SESSION_GAP_THRESHOLD_S:
+            sessions.append(
+                HeartSession(
+                    started_at=current[0].ts_utc,
+                    ended_at=current[-1].ts_utc,
+                    samples=current,
+                )
+            )
+            current = []
+        current.append(cur)
+
+    sessions.append(
+        HeartSession(
+            started_at=current[0].ts_utc,
+            ended_at=current[-1].ts_utc,
+            samples=current,
+        )
+    )
+    return sessions
 
 
 def _resolve_category(flags: dict[str, bool]) -> str:

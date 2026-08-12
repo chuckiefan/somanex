@@ -7,14 +7,20 @@ from pathlib import Path
 
 from somanex.ingest.heart import (
     CATEGORY_PRIORITY,
+    SESSION_GAP_THRESHOLD_S,
     HeartSample,
     parse_heartwatch_csv,
+    segment_into_sessions,
 )
 from tests.test_ingest.conftest import make_heartwatch_csv
 
 
 def _utc(y, mo, d, h, mi):
     return datetime(y, mo, d, h, mi, tzinfo=UTC)
+
+
+def _sample_at(y, mo, d, h, mi, bpm=60, category="静息"):
+    return HeartSample(ts_utc=_utc(y, mo, d, h, mi), bpm=bpm, category=category)
 
 
 def test_parse_reads_basic_rows(tmp_path: Path) -> None:
@@ -89,3 +95,67 @@ def test_parse_raises_on_missing_required_header(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         parse_heartwatch_csv(p)
+
+
+def test_segment_single_continuous_run_is_one_session() -> None:
+    samples = [
+        _sample_at(2026, 8, 11, 22, 0),
+        _sample_at(2026, 8, 11, 22, 5),
+        _sample_at(2026, 8, 11, 22, 10),
+        _sample_at(2026, 8, 11, 22, 15),  # exactly 15 min from previous — within threshold
+    ]
+    sessions = segment_into_sessions(samples)
+    assert len(sessions) == 1
+    assert sessions[0].started_at == _utc(2026, 8, 11, 22, 0)
+    assert sessions[0].ended_at == _utc(2026, 8, 11, 22, 15)
+    assert len(sessions[0].samples) == 4
+
+
+def test_segment_splits_at_gap_over_threshold() -> None:
+    samples = [
+        _sample_at(2026, 8, 11, 22, 0),
+        _sample_at(2026, 8, 11, 22, 10),
+        # 20-minute gap — breaks the session.
+        _sample_at(2026, 8, 11, 22, 30),
+        _sample_at(2026, 8, 11, 22, 40),
+    ]
+    sessions = segment_into_sessions(samples)
+    assert len(sessions) == 2
+    assert sessions[0].samples == samples[:2]
+    assert sessions[1].samples == samples[2:]
+
+
+def test_segment_does_not_split_across_midnight() -> None:
+    # Cross-midnight wear with ≤ 15 min gaps stays one session (ADR-0006 §1).
+    samples = [
+        _sample_at(2026, 8, 11, 23, 50),
+        _sample_at(2026, 8, 12, 0, 0),  # 10 min
+        _sample_at(2026, 8, 12, 0, 10),  # 10 min
+    ]
+    sessions = segment_into_sessions(samples)
+    assert len(sessions) == 1
+    assert sessions[0].started_at.day == 11
+    assert sessions[0].ended_at.day == 12
+
+
+def test_segment_sorts_unsorted_input() -> None:
+    samples = [
+        _sample_at(2026, 8, 11, 22, 10),
+        _sample_at(2026, 8, 11, 22, 0),
+        _sample_at(2026, 8, 11, 22, 5),
+    ]
+    sessions = segment_into_sessions(samples)
+    assert len(sessions) == 1
+    assert [s.ts_utc for s in sessions[0].samples] == [
+        _utc(2026, 8, 11, 22, 0),
+        _utc(2026, 8, 11, 22, 5),
+        _utc(2026, 8, 11, 22, 10),
+    ]
+
+
+def test_segment_empty_input_returns_empty() -> None:
+    assert segment_into_sessions([]) == []
+
+
+def test_segment_threshold_is_15_minutes() -> None:
+    assert SESSION_GAP_THRESHOLD_S == 15 * 60 == 900
