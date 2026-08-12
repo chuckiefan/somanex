@@ -17,14 +17,17 @@ no map-matching in ingest. Drift handling belongs in analyze/query.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 
 import fitdecode
 import msgpack
 
+from somanex.ingest._archive import archive_source_file, register_source_file, sha256_of
 from somanex.ingest._fit_frames import datetime_to_epoch_s, fmt_utc, semicircles_to_deg
 
 DeviceClass = Literal["apple_watch", "magene"]
@@ -362,3 +365,150 @@ def _assemble_activity(
         avg_cadence_rpm=avg_cadence_rpm,
         max_cadence_rpm=max_cadence_rpm,
     )
+
+
+# ---------------------------------------------------------------------------
+# Store write + top-level ingest_file (ADR-0009)
+#
+# ``_write_activity`` inserts the activities row, then for each StreamData its
+# streams row and the matching stream_summaries row (FK stream_id, UNIQUE).
+# ``ingest_file`` is the dispatcher entry point: SHA256-dedup the file, parse
+# once, and write. SHA256 dedup is the WHOLE idempotency story for Activity
+# (ADR-0009): there is no provenance table and no last-write-wins. Re-ingesting
+# an unchanged file is a TRUE no-op — it returns 0 without opening the reader.
+# The caller owns the transaction/commit.
+# ---------------------------------------------------------------------------
+
+
+def _write_activity(conn: sqlite3.Connection, dto: ActivityDTO, streams: list[StreamData]) -> int:
+    """Insert the activities row, its streams, and their summaries.
+
+    Inserts run on the caller's connection in order activities -> streams ->
+    stream_summaries so each child row can reference its parent's just-assigned
+    id. The caller commits. Returns the new ``activities.id``.
+    """
+    cur = conn.execute(
+        "INSERT INTO activities ("
+        "  source_file_id, sport, started_at, duration_s, total_distance_m, "
+        "  total_ascent_m, total_descent_m, total_calories, "
+        "  avg_heart_rate, max_heart_rate, avg_speed_ms, max_speed_ms, "
+        "  total_moving_time_s, avg_cadence_rpm, max_cadence_rpm"
+        ") VALUES ("
+        "  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+        ")",
+        (
+            dto.source_file_id,
+            dto.sport,
+            dto.started_at,
+            dto.duration_s,
+            dto.total_distance_m,
+            dto.total_ascent_m,
+            dto.total_descent_m,
+            dto.total_calories,
+            dto.avg_heart_rate,
+            dto.max_heart_rate,
+            dto.avg_speed_ms,
+            dto.max_speed_ms,
+            dto.total_moving_time_s,
+            dto.avg_cadence_rpm,
+            dto.max_cadence_rpm,
+        ),
+    )
+    assert cur.lastrowid is not None
+    activity_id = int(cur.lastrowid)
+
+    for s in streams:
+        scur = conn.execute(
+            "INSERT INTO streams (activity_id, field, blob) VALUES (?, ?, ?)",
+            (activity_id, s.field, s.blob),
+        )
+        assert scur.lastrowid is not None
+        stream_id = int(scur.lastrowid)
+        conn.execute(
+            "INSERT INTO stream_summaries "
+            "  (stream_id, value_mean, value_max, value_min, sample_count) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (stream_id, s.value_mean, s.value_max, s.value_min, s.sample_count),
+        )
+    return activity_id
+
+
+def _read_fit_messages(
+    path: Path,
+) -> tuple[
+    fitdecode.FitDataMessage | None,
+    list[fitdecode.FitDataMessage],
+    fitdecode.FitDataMessage | None,
+]:
+    """Read a FIT file via fitdecode; return (file_id_msg, record_msgs, session_msg).
+
+    Messages are collected in file order. ``record_msgs`` is the list of all
+    ``record`` messages; ``session_msg`` is the last ``session`` message (a
+    well-formed file has exactly one). Returns ``(None, [], None)`` if the file
+    has no messages.
+    """
+    file_id_msg: fitdecode.FitDataMessage | None = None
+    record_msgs: list[fitdecode.FitDataMessage] = []
+    session_msg: fitdecode.FitDataMessage | None = None
+    with fitdecode.FitReader(str(path)) as reader:
+        for frame in reader:
+            if frame.frame_type != fitdecode.FIT_FRAME_DATA:
+                continue
+            name = frame.name
+            if name == "file_id":
+                file_id_msg = frame
+            elif name == "record":
+                record_msgs.append(frame)
+            elif name == "session":
+                # Keep the last session message (a well-formed file has one).
+                session_msg = frame
+    return file_id_msg, record_msgs, session_msg
+
+
+def ingest_file(fit_path: Path, conn: sqlite3.Connection, workspace: Path) -> int:
+    """Ingest one ``.fit`` file; return the new ``activities.id``, or 0 if already ingested.
+
+    Parses the file, archives it (ADR-0007), registers its ``source_files`` row
+    (SHA256 dedup), and writes ``activities`` + ``streams`` +
+    ``stream_summaries``. If the SHA256 was already registered the call is a
+    TRUE no-op (ADR-0009): it returns 0 without opening the FIT reader or
+    writing any rows.
+
+    The caller owns the connection's transaction; this function does not commit.
+    """
+    digest = sha256_of(fit_path)
+
+    # SHA256 dedup short-circuit BEFORE parsing (ADR-0009). Re-ingesting an
+    # unchanged file must be a true no-op, so we never open the FIT reader on a
+    # re-run. We peek at the registry here because ``archive_source_file`` needs
+    # the earliest data timestamp (which requires parsing) to compute the year
+    # directory — so the archive/register pair cannot itself be the no-op gate.
+    existing = conn.execute("SELECT id FROM source_files WHERE sha256 = ?", (digest,)).fetchone()
+    if existing is not None:
+        return 0
+
+    # New file: read the messages once and reuse them for both the archive
+    # path's earliest timestamp and the activity assembly (no double-read).
+    file_id_msg, record_msgs, session_msg = _read_fit_messages(fit_path)
+
+    # Earliest data timestamp for the archive path (ADR-0007).
+    earliest_dt = datetime(1970, 1, 1, tzinfo=UTC)
+    if session_msg is not None and session_msg.has_field("start_time"):
+        earliest_dt = session_msg.get_value("start_time")
+    elif record_msgs:
+        earliest_dt = record_msgs[0].get_value("timestamp")
+
+    archive_rel = archive_source_file(fit_path, workspace, "fit", earliest_dt)
+    source_file_id, was_new = register_source_file(conn, "fit", archive_rel, digest)
+    if not was_new:
+        # Defensive: a concurrent ingest registered the same SHA256 between our
+        # peek and the insert. Treat as a no-op and skip the writes.
+        return 0
+
+    # Detect device class (validates the file_id message is present).
+    detect_device_class(file_id_msg)  # raises ValueError if missing
+
+    records = _parse_records(record_msgs)
+    streams = build_streams(records)
+    dto = _assemble_activity(session_msg, records, source_file_id)
+    return _write_activity(conn, dto, streams)
