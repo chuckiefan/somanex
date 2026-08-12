@@ -25,7 +25,7 @@ from typing import Literal
 import fitdecode
 import msgpack
 
-from somanex.ingest._fit_frames import datetime_to_epoch_s, semicircles_to_deg
+from somanex.ingest._fit_frames import datetime_to_epoch_s, fmt_utc, semicircles_to_deg
 
 DeviceClass = Literal["apple_watch", "magene"]
 
@@ -207,3 +207,158 @@ def build_streams(records: RawRecords) -> list[StreamData]:
         hr_idx = next((i for i, s in enumerate(streams) if s.field == "heart_rate"), -1)
         streams.insert(hr_idx + 1, gps)
     return streams
+
+
+# ---------------------------------------------------------------------------
+# Activity assembly (ADR-0009)
+#
+# ``ActivityDTO`` holds the values that map onto one ``activities`` row: the 5
+# base columns from 0001 (source_file_id, sport, started_at, duration_s,
+# total_distance_m) plus the 10 session-aggregate columns from 0004. Assembly
+# prefers the FIT ``session`` message's aggregates and falls back to deriving
+# started_at / duration_s from the record stream when no session is present.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ActivityDTO:
+    """Per-Activity values that map onto ``activities`` columns (ADR-0009).
+
+    The 10 trailing aggregate fields mirror the nullable columns added in
+    migration 0004; each is ``None`` when the session message omits it (e.g.
+    Apple Watch sessions lack cadence and calories).
+    """
+
+    source_file_id: int
+    sport: str | None
+    started_at: str  # ISO-8601 UTC (Q16)
+    duration_s: int | None
+    total_distance_m: float | None
+    total_ascent_m: float | None
+    total_descent_m: float | None
+    total_calories: int | None
+    avg_heart_rate: int | None
+    max_heart_rate: int | None
+    avg_speed_ms: float | None
+    max_speed_ms: float | None
+    total_moving_time_s: int | None
+    avg_cadence_rpm: int | None
+    max_cadence_rpm: int | None
+
+
+# FIT ``sport`` is an enum field; map the common SDK enum codes to our sport
+# strings. Covers the device classes we ingest today (cycling/running/walking).
+_SPORT_MAP: dict[int, str] = {
+    1: "cycling",
+    2: "transition",  # triathlon transition — kept verbatim
+    11: "running",
+    12: "walking",
+    17: "hiking",
+}
+# fitdecode may render the enum as its name; accept those string values too.
+_SPORT_NAME_MAP: dict[str, str] = {
+    "cycling": "cycling",
+    "running": "running",
+    "walking": "walking",
+    "hiking": "hiking",
+}
+
+
+def _sport_from_session(msg: fitdecode.FitDataMessage) -> str | None:
+    """Map the session ``sport`` field (enum code or name) to our sport string."""
+    if not msg.has_field("sport"):
+        return None
+    val = msg.get_value("sport")
+    if isinstance(val, str):
+        lower = val.lower()
+        return _SPORT_NAME_MAP.get(lower, lower)
+    return _SPORT_MAP.get(int(val))
+
+
+def _session_value(msg: fitdecode.FitDataMessage, name: str) -> float | None:
+    """Return the session aggregate as float, or None if the field is absent."""
+    if msg.has_field(name):
+        return float(msg.get_value(name))
+    return None
+
+
+def _session_value_int(msg: fitdecode.FitDataMessage, name: str) -> int | None:
+    """Return the session aggregate as a rounded int, or None if absent."""
+    v = _session_value(msg, name)
+    return round(v) if v is not None else None
+
+
+def _assemble_activity(
+    session_msg: fitdecode.FitDataMessage | None,
+    records: RawRecords,
+    source_file_id: int,
+) -> ActivityDTO:
+    """Assemble an ``ActivityDTO`` from the session message and records.
+
+    Session-message aggregates are preferred (ADR-0009); ``started_at`` and
+    ``duration_s`` fall back to the record stream when no session is present.
+    Raises ``ValueError`` if neither a session nor records can determine
+    ``started_at`` (empty records and no session message).
+    """
+    sport: str | None = None
+    started_at: str | None = None
+    duration_s: int | None = None
+    total_distance_m: float | None = None
+    total_ascent_m: float | None = None
+    total_descent_m: float | None = None
+    total_calories: int | None = None
+    avg_heart_rate: int | None = None
+    max_heart_rate: int | None = None
+    avg_speed_ms: float | None = None
+    max_speed_ms: float | None = None
+    total_moving_time_s: int | None = None
+    avg_cadence_rpm: int | None = None
+    max_cadence_rpm: int | None = None
+
+    if session_msg is not None:
+        sport = _sport_from_session(session_msg)
+        if session_msg.has_field("start_time"):
+            started_at = fmt_utc(session_msg.get_value("start_time"))
+        total_distance_m = _session_value(session_msg, "total_distance")
+        elapsed = _session_value(session_msg, "total_elapsed_time")
+        duration_s = round(elapsed) if elapsed is not None else None
+        total_ascent_m = _session_value(session_msg, "total_ascent")
+        total_descent_m = _session_value(session_msg, "total_descent")
+        total_calories = _session_value_int(session_msg, "total_calories")
+        avg_heart_rate = _session_value_int(session_msg, "avg_heart_rate")
+        max_heart_rate = _session_value_int(session_msg, "max_heart_rate")
+        # enhanced_* preference applies to session-level speed too (pillar 3).
+        avg_speed_ms = _prefer_enhanced(session_msg, "avg_speed", "enhanced_avg_speed")
+        max_speed_ms = _prefer_enhanced(session_msg, "max_speed", "enhanced_max_speed")
+        moving = _session_value(session_msg, "total_moving_time")
+        total_moving_time_s = round(moving) if moving is not None else None
+        avg_cadence_rpm = _session_value_int(session_msg, "avg_cadence")
+        max_cadence_rpm = _session_value_int(session_msg, "max_cadence")
+
+    # Record-derived fallbacks for started_at / duration_s.
+    if records.timestamps:
+        if started_at is None:
+            started_at = fmt_utc(records.timestamps[0])
+        if duration_s is None:
+            duration_s = int((records.timestamps[-1] - records.timestamps[0]).total_seconds())
+
+    if started_at is None:
+        raise ValueError("cannot assemble Activity: no session message and no record timestamps")
+
+    return ActivityDTO(
+        source_file_id=source_file_id,
+        sport=sport,
+        started_at=started_at,
+        duration_s=duration_s,
+        total_distance_m=total_distance_m,
+        total_ascent_m=total_ascent_m,
+        total_descent_m=total_descent_m,
+        total_calories=total_calories,
+        avg_heart_rate=avg_heart_rate,
+        max_heart_rate=max_heart_rate,
+        avg_speed_ms=avg_speed_ms,
+        max_speed_ms=max_speed_ms,
+        total_moving_time_s=total_moving_time_s,
+        avg_cadence_rpm=avg_cadence_rpm,
+        max_cadence_rpm=max_cadence_rpm,
+    )

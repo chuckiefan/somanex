@@ -5,10 +5,18 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import msgpack
+import pytest
 
 from somanex.ingest._fit_frames import datetime_to_epoch_s
-from somanex.ingest.fit import RawRecords, _parse_records, build_streams, detect_device_class
-from tests.test_ingest.conftest import make_file_id_msg, make_record_msg
+from somanex.ingest.fit import (
+    ActivityDTO,
+    RawRecords,
+    _assemble_activity,
+    _parse_records,
+    build_streams,
+    detect_device_class,
+)
+from tests.test_ingest.conftest import make_file_id_msg, make_record_msg, make_session_msg
 
 
 def test_detect_device_class_magene() -> None:
@@ -22,8 +30,6 @@ def test_detect_device_class_apple_watch_for_strava() -> None:
 
 
 def test_detect_device_class_raises_on_none() -> None:
-    import pytest
-
     with pytest.raises(ValueError):
         detect_device_class(None)
 
@@ -192,3 +198,96 @@ def test_build_streams_speed_uses_field_name_speed_regardless_of_source() -> Non
     streams = build_streams(rec)
     assert "speed" in {s.field for s in streams}
     assert "enhanced_speed" not in {s.field for s in streams}
+
+
+# ---------------------------------------------------------------------------
+# Activity assembly: _assemble_activity (ADR-0009) — session aggregates + DTO
+# ---------------------------------------------------------------------------
+
+
+def test_assemble_activity_uses_session_aggregates_when_present() -> None:
+    t0 = datetime(2026, 8, 12, 10, 0, 0, tzinfo=UTC)
+    sess = make_session_msg(
+        "cycling",
+        t0,
+        total_elapsed_time=3600,
+        total_distance=25000.0,
+        total_ascent=350,
+        total_descent=350,
+        total_calories=500,
+        avg_heart_rate=145,
+        max_heart_rate=175,
+        avg_speed=6.9,
+        max_speed=12.5,
+        total_moving_time=3300,
+        avg_cadence=85,
+        max_cadence=110,
+    )
+    rec = _raw_with_n_samples(2, heart_rate=[140.0, 150.0])
+    dto: ActivityDTO = _assemble_activity(sess, rec, source_file_id=1)
+    assert dto.source_file_id == 1
+    assert dto.sport == "cycling"
+    assert dto.started_at == "2026-08-12T10:00:00.000Z"
+    assert dto.duration_s == 3600
+    assert dto.total_distance_m == 25000.0
+    assert dto.total_ascent_m == 350.0
+    assert dto.total_calories == 500
+    assert dto.avg_heart_rate == 145
+    assert dto.max_heart_rate == 175
+    assert dto.avg_speed_ms == 6.9
+    assert dto.max_speed_ms == 12.5
+    assert dto.total_moving_time_s == 3300
+    assert dto.avg_cadence_rpm == 85
+    assert dto.max_cadence_rpm == 110
+
+
+def test_assemble_activity_prefers_enhanced_avg_speed() -> None:
+    t0 = datetime(2026, 8, 12, 10, 0, 0, tzinfo=UTC)
+    sess = make_session_msg(
+        "cycling",
+        t0,
+        avg_speed=6.0,
+        enhanced_avg_speed=6.94,
+        max_speed=12.0,
+        enhanced_max_speed=12.5,
+    )
+    rec = _raw_with_n_samples(1, heart_rate=[140.0])
+    dto = _assemble_activity(sess, rec, source_file_id=1)
+    assert dto.avg_speed_ms == 6.94
+    assert dto.max_speed_ms == 12.5
+
+
+def test_assemble_activity_apple_watch_has_null_cadence_and_calories() -> None:
+    # Apple Watch session lacks cadence/calories; those columns must be None.
+    t0 = datetime(2026, 8, 12, 10, 0, 0, tzinfo=UTC)
+    sess = make_session_msg(
+        "running",
+        t0,
+        total_elapsed_time=1800,
+        avg_heart_rate=150,
+        max_heart_rate=180,
+    )
+    rec = _raw_with_n_samples(2, heart_rate=[140.0, 150.0])
+    dto = _assemble_activity(sess, rec, source_file_id=1)
+    assert dto.avg_cadence_rpm is None
+    assert dto.max_cadence_rpm is None
+    assert dto.total_calories is None
+
+
+def test_assemble_activity_falls_back_to_records_when_no_session() -> None:
+    # No session message: derive started_at/duration from records.
+    rec = _raw_with_n_samples(3, heart_rate=[140.0, 145.0, 150.0])
+    dto = _assemble_activity(None, rec, source_file_id=7)
+    assert dto.source_file_id == 7
+    assert dto.started_at == "2026-08-12T10:00:00.000Z"
+    # duration = last_ts - first_ts = 2s.
+    assert dto.duration_s == 2
+    assert dto.sport is None
+    assert dto.total_distance_m is None
+    assert dto.total_calories is None
+
+
+def test_assemble_activity_empty_records_without_session_raises() -> None:
+    # Cannot determine started_at with no records and no session.
+    with pytest.raises(ValueError):
+        _assemble_activity(None, RawRecords(), source_file_id=1)
