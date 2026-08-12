@@ -424,3 +424,54 @@ def test_overlapping_exports_with_value_drift_collapse_to_one_night(
         (night["id"],),
     ).fetchone()["n"]
     assert prov == 3
+
+
+# --- dispatch: routing AutoSleep CSVs (Task 6) ---------------------------- #
+
+from somanex.ingest.dispatch import dispatch  # noqa: E402
+
+
+def test_dispatch_single_autosleep_csv(tmp_path: Path) -> None:
+    workspace, conn = _workspace_and_conn(tmp_path)
+    p = tmp_path / "AutoSleep-导出-20260811.csv"
+    write_synthetic_autosleep_csv(
+        p,
+        rows=[
+            _one_night_row(**{"ISO8601": "2026-08-10"}),
+            _one_night_row(**{"ISO8601": "2026-08-11"}),
+        ],
+    )
+    n = dispatch(p, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    assert n == 2
+
+
+def test_dispatch_directory_of_csvs(tmp_path: Path) -> None:
+    workspace, conn = _workspace_and_conn(tmp_path)
+    root = tmp_path / "sleep_root"
+    root.mkdir()
+    write_synthetic_autosleep_csv(
+        root / "a.csv", rows=[_one_night_row(**{"ISO8601": "2026-08-10"})]
+    )
+    write_synthetic_autosleep_csv(
+        root / "b.csv", rows=[_one_night_row(**{"ISO8601": "2026-08-11"})]
+    )
+    n = dispatch(root, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    assert n == 2
+    nights = conn.execute("SELECT night_id FROM sleep_sessions ORDER BY night_id").fetchall()
+    assert [r["night_id"] for r in nights] == ["2026-08-10", "2026-08-11"]
+
+
+def test_dispatch_ignores_non_csv_files(tmp_path: Path) -> None:
+    workspace, conn = _workspace_and_conn(tmp_path)
+    root = tmp_path / "sleep_root"
+    root.mkdir()
+    write_synthetic_autosleep_csv(
+        root / "a.csv", rows=[_one_night_row(**{"ISO8601": "2026-08-10"})]
+    )
+    (root / "notes.txt").write_text("not a csv")
+    (root / "readme.md").write_text("# nope")
+    n = dispatch(root, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    assert n == 1
