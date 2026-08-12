@@ -28,6 +28,17 @@ def test_archive_uses_year_subfolder(tmp_path: Path) -> None:
     assert (workspace / archived).read_bytes() == b"hello"
 
 
+def test_archive_preserves_non_ascii_filename(tmp_path: Path) -> None:
+    # AutoSleep filenames are Chinese; ADR-0007 requires verbatim preservation.
+    src = tmp_path / "AutoSleep-导出-20260811.csv"
+    src.write_bytes(b"x")
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    archived = archive_source_file(src, workspace, "sleep", datetime(2026, 8, 11, tzinfo=UTC))
+    assert archived.name == "AutoSleep-导出-20260811.csv"
+    assert (workspace / archived).exists()
+
+
 def test_archive_handles_name_collision_with_sha_suffix(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     (workspace / "sources" / "heart" / "2026").mkdir(parents=True)
