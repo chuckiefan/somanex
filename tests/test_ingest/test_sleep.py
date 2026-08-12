@@ -1,7 +1,8 @@
-"""Tests for Sleep Session ingest: column map, parser, tz (ADR-0008)."""
+"""Tests for Sleep Session ingest: column map, parser, tz, Store write (ADR-0008)."""
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -12,8 +13,10 @@ from somanex.ingest.sleep import (
     _DROPPED_HEADERS,
     _parse_duration_seconds,
     _parse_local_to_utc,
+    ingest_file,
     parse_autosleep_csv,
 )
+from somanex.store.db import apply_migrations, connect
 from tests.test_ingest.conftest import AUTOSLEEP_HEADERS, write_synthetic_autosleep_csv
 
 LOCAL_TZ = ZoneInfo("Asia/Shanghai")  # +08:00
@@ -246,3 +249,123 @@ def test_parse_multiple_nights(tmp_path: Path) -> None:
     )
     dtos = parse_autosleep_csv(p, LOCAL_TZ)
     assert [d.night_id for d in dtos] == ["2026-08-10", "2026-08-11", "2026-08-12"]
+
+
+# --- Store write path (ingest_file) --------------------------------------- #
+
+
+def _workspace_and_conn(tmp_path: Path) -> tuple[Path, sqlite3.Connection]:
+    """Create a fresh workspace dir + migrated Store connection (caller commits)."""
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+    return workspace, conn
+
+
+def test_ingest_file_writes_one_row_per_night(tmp_path: Path) -> None:
+    workspace, conn = _workspace_and_conn(tmp_path)
+    p = tmp_path / "sleep.csv"
+    write_synthetic_autosleep_csv(
+        p,
+        rows=[
+            _one_night_row(**{"ISO8601": "2026-08-10"}),
+            _one_night_row(**{"ISO8601": "2026-08-11"}),
+        ],
+    )
+    n = ingest_file(p, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    assert n == 2
+    nights = conn.execute("SELECT night_id FROM sleep_sessions ORDER BY night_id").fetchall()
+    assert [r["night_id"] for r in nights] == ["2026-08-10", "2026-08-11"]
+
+
+def test_ingest_file_archives_csv_under_year_subfolder(tmp_path: Path) -> None:
+    workspace, conn = _workspace_and_conn(tmp_path)
+    p = tmp_path / "AutoSleep-导出-20260811.csv"
+    write_synthetic_autosleep_csv(p, rows=[_one_night_row()])
+    ingest_file(p, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    rows = conn.execute("SELECT path FROM source_files WHERE source_type='sleep'").fetchall()
+    assert len(rows) == 1
+    # Earliest data year is 2026 (the night's year) -> sources/sleep/2026/...
+    assert "sources/sleep/2026/" in rows[0]["path"]
+
+
+def test_ingest_file_idempotent_on_re_run_unchanged_file(tmp_path: Path) -> None:
+    # Re-ingesting the SAME file content is a no-op: SHA256 dedup means no new
+    # source_file row, and the UPSERT overwrites sleep_sessions with identical
+    # values. The night row count stays at 1.
+    workspace, conn = _workspace_and_conn(tmp_path)
+    p = tmp_path / "sleep.csv"
+    write_synthetic_autosleep_csv(p, rows=[_one_night_row()])
+    n1 = ingest_file(p, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    n2 = ingest_file(p, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    assert n1 == 1 and n2 == 1
+    rows = conn.execute("SELECT * FROM sleep_sessions").fetchall()
+    assert len(rows) == 1
+    sf = conn.execute("SELECT COUNT(*) AS n FROM source_files").fetchone()["n"]
+    assert sf == 1  # SHA256 dedup
+
+
+def test_ingest_file_last_write_wins_on_night_id(tmp_path: Path) -> None:
+    # Two CSVs covering the same night with DIFFERENT values (AutoSleep's value
+    # drift). The second ingest overwrites the first; the night row count stays
+    # 1 and the stored values are from the second file.
+    workspace, conn = _workspace_and_conn(tmp_path)
+    p1 = tmp_path / "sleep_v1.csv"
+    write_synthetic_autosleep_csv(p1, rows=[_one_night_row(**{"效率": "80.0"})])
+    p2 = tmp_path / "sleep_v2.csv"
+    write_synthetic_autosleep_csv(p2, rows=[_one_night_row(**{"效率": "92.0"})])
+
+    ingest_file(p1, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    ingest_file(p2, conn, workspace, LOCAL_TZ)
+    conn.commit()
+
+    rows = conn.execute("SELECT * FROM sleep_sessions").fetchall()
+    assert len(rows) == 1  # one row per night (last-write-wins)
+    assert rows[0]["efficiency_pct"] == pytest.approx(92.0)
+
+
+def test_ingest_file_provenance_links_night_to_all_contributing_csvs(
+    tmp_path: Path,
+) -> None:
+    workspace, conn = _workspace_and_conn(tmp_path)
+    p1 = tmp_path / "sleep_v1.csv"
+    write_synthetic_autosleep_csv(p1, rows=[_one_night_row(**{"效率": "80.0"})])
+    p2 = tmp_path / "sleep_v2.csv"
+    write_synthetic_autosleep_csv(p2, rows=[_one_night_row(**{"效率": "92.0"})])
+
+    ingest_file(p1, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    ingest_file(p2, conn, workspace, LOCAL_TZ)
+    conn.commit()
+
+    night = conn.execute("SELECT id FROM sleep_sessions WHERE night_id='2026-08-11'").fetchone()
+    prov = conn.execute(
+        "SELECT source_file_id FROM sleep_session_sources WHERE session_id=?",
+        (night["id"],),
+    ).fetchall()
+    # Both CSVs contributed; UPSERT did not collapse them.
+    assert len(prov) == 2
+
+
+def test_ingest_file_provenance_upsert_preserves_original_ingested_at(
+    tmp_path: Path,
+) -> None:
+    # Re-ingesting the same file must NOT overwrite the provenance row's
+    # ingested_at (that's the point of UPSERT DO NOTHING; documents that the
+    # link was first seen at the earlier time).
+    workspace, conn = _workspace_and_conn(tmp_path)
+    p = tmp_path / "sleep.csv"
+    write_synthetic_autosleep_csv(p, rows=[_one_night_row()])
+    ingest_file(p, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    first = conn.execute("SELECT ingested_at FROM sleep_session_sources").fetchone()["ingested_at"]
+    ingest_file(p, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    second = conn.execute("SELECT ingested_at FROM sleep_session_sources").fetchone()["ingested_at"]
+    assert first == second

@@ -15,9 +15,10 @@ This module:
   * Parses each row into a ``SleepSessionDTO``: ``night_id`` stored verbatim
     (the dedup key), ``bedtime``/``wake_time`` normalized from local-tz to UTC.
 
-This module does NOT write to the Store — it produces DTOs only. Persistence
-(UPSERT into ``sleep_sessions`` + ``sleep_session_sources`` provenance, with
-last-write-wins on ``night_id`` per ADR-0008 §3) is a separate ingest step.
+Persistence is in this module too: ``ingest_file`` archives one CSV, parses it,
+UPSERTs each night into ``sleep_sessions`` (last-write-wins on ``night_id`` per
+ADR-0008 §3), and writes ``sleep_session_sources`` provenance linking each night
+to its contributing source file(s).
 
 Idempotency (ADR-0001): file-level SHA256 dedup; night-level UPSERT.
 """
@@ -26,10 +27,17 @@ from __future__ import annotations
 
 import csv
 import re
+import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from somanex.ingest._archive import (
+    archive_source_file,
+    register_source_file,
+    sha256_of,
+)
 
 # Authoritative Chinese-header -> schema-column mapping. Keys are the REAL
 # AutoSleep column header strings (verified against ADR-0008 `was <chinese>`
@@ -232,3 +240,112 @@ def _coerce(col: str, raw: str) -> int | float | None:
         return float(s)
     except ValueError:
         return None
+
+
+# --- Store write path (ADR-0008 §3) --------------------------------------- #
+
+# The set of sleep_sessions columns that ingest_file writes (everything except
+# id and updated_at, which the schema auto-fills). Order matches the DTO field
+# order so getattr(dto, c) lines up with the placeholders.
+_SESSION_COLUMNS: list[str] = [
+    "night_id",
+    "bedtime",
+    "wake_time",
+    "sleep_duration_s",
+    "awake_duration_s",
+    "sleep_latency_s",
+    "efficiency_pct",
+    "rem_duration_s",
+    "deep_duration_s",
+    "sleep_hr_mean",
+    "waking_hr",
+    "daytime_hr_mean",
+    "hrv",
+    "sleep_hrv",
+    "spo2_mean",
+    "spo2_min",
+    "spo2_max",
+    "resp_rate_mean",
+    "resp_rate_min",
+    "resp_rate_max",
+]
+
+
+def _earliest_year(dtos: list[SleepSessionDTO]) -> int:
+    """Year of the earliest night, for the archive subfolder (ADR-0007).
+
+    Falls back to the current UTC year when there are no DTOs (an all-empty
+    export); in that case ``ingest_file`` still archives and registers the file
+    so its SHA256 is tracked for idempotency.
+    """
+    years = [datetime.fromisoformat(d.bedtime.replace("Z", "+00:00")).year for d in dtos]
+    return min(years) if years else datetime.now(tz=UTC).year
+
+
+def _upsert_session(conn: sqlite3.Connection, dto: SleepSessionDTO) -> int:
+    """INSERT ... ON CONFLICT(night_id) DO UPDATE (last-write-wins); return id.
+
+    All columns except ``night_id`` are overwritten on conflict so re-ingesting
+    a changed CSV replaces the stored values for that night (ADR-0008 §3).
+    ``updated_at`` is bumped explicitly; ``id`` is stable across updates, so
+    provenance rows added against an earlier ingest still reference the same row.
+    """
+    cols = _SESSION_COLUMNS
+    placeholders = ", ".join("?" for _ in cols)
+    values = [getattr(dto, c) for c in cols]
+    updates = ", ".join(f"{c} = excluded.{c}" for c in cols if c != "night_id")
+    conn.execute(
+        f"INSERT INTO sleep_sessions ({', '.join(cols)}) "
+        f"VALUES ({placeholders}) "
+        f"ON CONFLICT(night_id) DO UPDATE SET {updates}, "
+        f"updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+        values,
+    )
+    row = conn.execute(
+        "SELECT id FROM sleep_sessions WHERE night_id = ?", (dto.night_id,)
+    ).fetchone()
+    return int(row["id"])
+
+
+def _upsert_provenance(conn: sqlite3.Connection, session_id: int, source_file_id: int) -> None:
+    """Link night to source file, preserving the original ``ingested_at``.
+
+    Uses ``ON CONFLICT(session_id, source_file_id) DO NOTHING`` so re-ingest
+    does not overwrite the original provenance timestamp (better traceability
+    under AutoSleep value drift). Stale rows are NOT deleted: a night that
+    was once contributed by an older file keeps that link in its history.
+    See Global Constraints.
+    """
+    conn.execute(
+        "INSERT INTO sleep_session_sources (session_id, source_file_id) "
+        "VALUES (?, ?) "
+        "ON CONFLICT(session_id, source_file_id) DO NOTHING",
+        (session_id, source_file_id),
+    )
+
+
+def ingest_file(
+    csv_path: Path, conn: sqlite3.Connection, workspace: Path, local_tz: ZoneInfo
+) -> int:
+    """Archive + parse + UPSERT one AutoSleep CSV; return nights written.
+
+    The file is always archived and registered (even if it yields zero nights,
+    e.g. an all-empty export) so its SHA256 is tracked for idempotency. Returns
+    the count of nights actually written — each UPSERT counts once, including
+    overwrites of an existing night.
+
+    The caller owns ``conn`` and is responsible for ``commit()``/rollback; this
+    function issues writes only.
+    """
+    dtos = parse_autosleep_csv(csv_path, local_tz)
+    earliest_dt = datetime(_earliest_year(dtos), 1, 1, tzinfo=UTC) if dtos else datetime.now(tz=UTC)
+    digest = sha256_of(csv_path)
+    archive_rel = archive_source_file(csv_path, workspace, "sleep", earliest_dt)
+    source_file_id, _ = register_source_file(conn, "sleep", archive_rel, digest)
+
+    written = 0
+    for dto in dtos:
+        session_id = _upsert_session(conn, dto)
+        _upsert_provenance(conn, session_id, source_file_id)
+        written += 1
+    return written
