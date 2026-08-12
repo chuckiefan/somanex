@@ -1,8 +1,89 @@
-"""Ingest: heart-rate data from HeartWatch exports."""
+"""Ingest: Heart Rate Sample data from HeartWatch CSV exports (ADR-0006).
+
+A Heart Rate Sample session is a maximal run of samples where every adjacent
+pair is <= 15 minutes apart (ADR-0006 Decision S1). Sessions are stored as one
+``heart_rate_sessions`` row whose ``blob`` is a MessagePack BLOB of
+``[(ts_iso_utc, bpm, category), ...]`` with inline summary columns (Decision
+S2). Samples dedup by ISO timestamp across files (Decision S3), and provenance
+is many-to-many (Decision S4).
+"""
 
 from __future__ import annotations
 
+import csv
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
-def parse(file_path: str) -> None:
-    """Parse a HeartWatch Source File into heart-rate records."""
-    raise NotImplementedError
+# Empirical threshold (ADR-0006 Context): 95% of real inter-sample gaps are
+# under 15 min; > 15 min separates "wearing" from "charging/off-wrist".
+# Tunable here without a schema change (ADR-0006 Consequences).
+SESSION_GAP_THRESHOLD_S = 15 * 60
+
+# The four HeartWatch boolean flag columns, highest-priority first. When flags
+# overlap (abnormal), the first match wins. ADR-0006 does not pin the tiebreak;
+# exercise is chosen as dominant because it is the rarest and most salient.
+CATEGORY_PRIORITY: tuple[str, ...] = ("锻炼", "步行", "静息", "睡眠")
+_FALLBACK_CATEGORY = "其他"
+
+# Map a category label to the boolean column that asserts it.
+_CATEGORY_TO_FLAG = {
+    "睡眠": "睡眠",
+    "静息": "静息",
+    "步行": "步行",
+    "锻炼": "锻炼",
+}
+
+# Required headers (the parser maps by name, so order in the file is irrelevant).
+_REQUIRED_HEADERS = ("时间", "心率", "睡眠", "静息", "步行", "锻炼")
+_BOOL_TRUE = "是"
+
+
+@dataclass(frozen=True)
+class HeartSample:
+    """One parsed HeartWatch row."""
+
+    ts_utc: datetime  # UTC-aware
+    bpm: int
+    category: str
+
+
+def _resolve_category(flags: dict[str, bool]) -> str:
+    """Pick the highest-priority true flag; fall back to ``其他``."""
+    for cat in CATEGORY_PRIORITY:
+        if flags.get(_CATEGORY_TO_FLAG[cat], False):
+            return cat
+    return _FALLBACK_CATEGORY
+
+
+def parse_heartwatch_csv(path: Path) -> list[HeartSample]:
+    """Parse a HeartWatch CSV into ``HeartSample`` rows (CSV order, unsorted).
+
+    Converts the ``+08:00`` (or any offset) timestamp to UTC at parse time.
+    Raises ``ValueError`` if a required header is missing.
+    """
+    # utf-8-sig transparently strips a UTF-8 BOM if present.
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        headers = reader.fieldnames or ()
+        missing = [h for h in _REQUIRED_HEADERS if h not in headers]
+        if missing:
+            raise ValueError(f"{path}: missing required HeartWatch header(s): {missing}")
+
+        samples: list[HeartSample] = []
+        for row in reader:
+            ts_raw = (row["时间"] or "").strip()
+            bpm_raw = (row["心率"] or "").strip()
+            if not ts_raw or not bpm_raw:
+                continue  # skip blank trailing rows
+            ts_local = datetime.fromisoformat(ts_raw)  # native offset parse
+            ts_utc = ts_local.astimezone(UTC)
+            flags = {h: (row[h] == _BOOL_TRUE) for h in ("睡眠", "静息", "步行", "锻炼")}
+            samples.append(
+                HeartSample(
+                    ts_utc=ts_utc,
+                    bpm=int(bpm_raw),
+                    category=_resolve_category(flags),
+                )
+            )
+        return samples
