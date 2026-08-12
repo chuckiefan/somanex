@@ -16,6 +16,8 @@ from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
+import msgpack
+
 # Empirical threshold (ADR-0006 Context): 95% of real inter-sample gaps are
 # under 15 min; > 15 min separates "wearing" from "charging/off-wrist".
 # Tunable here without a schema change (ADR-0006 Consequences).
@@ -135,3 +137,36 @@ def parse_heartwatch_csv(path: Path) -> list[HeartSample]:
                 )
             )
         return samples
+
+
+@dataclass(frozen=True)
+class SessionBlob:
+    """Encoded BLOB + inline summary columns for one heart_rate_sessions row."""
+
+    blob: bytes
+    sample_count: int
+    bpm_mean: float | None
+    bpm_min: float | None
+    bpm_max: float | None
+
+
+def _fmt_utc_iso(dt: datetime) -> str:
+    """Format a UTC-aware datetime as the store's ISO-8601 millisecond string."""
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def encode_session_blob(session: HeartSession) -> SessionBlob:
+    """Build the MessagePack BLOB and inline bpm summary for one session.
+
+    The BLOB layout is ``[(ts_iso_utc, bpm, category), ...]`` (ADR-0006 §2).
+    """
+    tuples = [(_fmt_utc_iso(s.ts_utc), s.bpm, s.category) for s in session.samples]
+    bpms = [s.bpm for s in session.samples]
+    count = len(bpms)
+    return SessionBlob(
+        blob=msgpack.packb(tuples, use_bin_type=True),
+        sample_count=count,
+        bpm_mean=(sum(bpms) / count) if count else None,
+        bpm_min=float(min(bpms)) if count else None,
+        bpm_max=float(max(bpms)) if count else None,
+    )

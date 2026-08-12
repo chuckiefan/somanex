@@ -9,6 +9,7 @@ from somanex.ingest.heart import (
     CATEGORY_PRIORITY,
     SESSION_GAP_THRESHOLD_S,
     HeartSample,
+    HeartSession,
     parse_heartwatch_csv,
     segment_into_sessions,
 )
@@ -159,3 +160,61 @@ def test_segment_empty_input_returns_empty() -> None:
 
 def test_segment_threshold_is_15_minutes() -> None:
     assert SESSION_GAP_THRESHOLD_S == 15 * 60 == 900
+
+
+import msgpack  # noqa: E402 (placed late to keep the blob tests grouped)
+import pytest  # noqa: E402 (placed late to keep the blob tests grouped)
+
+from somanex.ingest.heart import encode_session_blob  # noqa: E402
+
+
+def _session(samples):
+    """Wrap samples into a HeartSession spanning their min/max timestamps."""
+    ordered = sorted(samples, key=lambda s: s.ts_utc)
+    return HeartSession(
+        started_at=ordered[0].ts_utc,
+        ended_at=ordered[-1].ts_utc,
+        samples=ordered,
+    )
+
+
+def test_encode_blob_round_trips_samples() -> None:
+    session = _session(
+        [
+            _sample_at(2026, 8, 11, 22, 0, bpm=60, category="睡眠"),
+            _sample_at(2026, 8, 11, 22, 5, bpm=62, category="静息"),
+        ]
+    )
+    out = encode_session_blob(session)
+    decoded = msgpack.unpackb(out.blob, raw=False)
+    # msgpack.unpackb returns lists, not tuples; compare element-wise.
+    assert decoded == [
+        ["2026-08-11T22:00:00.000Z", 60, "睡眠"],
+        ["2026-08-11T22:05:00.000Z", 62, "静息"],
+    ]
+
+
+def test_encode_blob_summary_stats() -> None:
+    session = _session(
+        [
+            _sample_at(2026, 8, 11, 22, 0, bpm=60),
+            _sample_at(2026, 8, 11, 22, 5, bpm=80),
+            _sample_at(2026, 8, 11, 22, 10, bpm=100),
+        ]
+    )
+    out = encode_session_blob(session)
+    assert out.sample_count == 3
+    assert out.bpm_min == 60
+    assert out.bpm_max == 100
+    assert out.bpm_mean == pytest.approx(80.0)
+
+
+def test_encode_blob_single_sample() -> None:
+    session = _session([_sample_at(2026, 8, 11, 22, 0, bpm=72)])
+    out = encode_session_blob(session)
+    assert out.sample_count == 1
+    assert out.bpm_mean == 72
+    assert out.bpm_min == 72
+    assert out.bpm_max == 72
+    decoded = msgpack.unpackb(out.blob, raw=False)
+    assert len(decoded) == 1
