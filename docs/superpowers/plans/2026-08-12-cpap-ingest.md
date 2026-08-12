@@ -34,16 +34,18 @@ New and modified files, each with one clear responsibility:
 |------|----------------|--------|
 | `pyproject.toml` | Add `pyedflib>=0.1.42` to `[project.dependencies]` | Modify |
 | `src/somanex/store/migrations/0005_cpap_sessions.sql` | The two new tables (per ADR-0010 Schema section) | Create |
-| `src/somanex/ingest/_edf.py` | Low-level EDF helpers: SHA256 archiving, EDF+ TAL parser, ResMed code extraction. Pure functions, no Store access. | Create |
+| `src/somanex/ingest/_archive.py` | Shared, source-agnostic archiving primitives: SHA256, ADR-0007 archive-path layout, `register_source_file`. Pure functions + a connection arg; no domain logic. (Shared across CPAP, HR, Sleep, Activity.) | Create |
+| `src/somanex/ingest/_edf.py` | Low-level EDF helpers: EDF+ TAL parser, ResMed code extraction. Pure functions, no Store access. | Create |
 | `src/somanex/ingest/cpap.py` | CPAP-specific ingest logic: parse PLD via pyedflib, assemble a night's segments into a `CpapSessionDTO`, write to Store. | Create (replaces current stub) |
 | `src/somanex/ingest/dispatch.py` | Routes `somanex ingest <path>` to the right source module by file/path heuristics. Currently only CPAP is wired; others raise `NotImplementedError`. | Create |
 | `src/somanex/cli.py` | Wire the `ingest` command to `ingest.dispatch.dispatch`. | Modify |
 | `tests/test_store/test_cpap_migration.py` | Tests for the new migration (tables exist, FK cascade, UNIQUE constraint). | Create |
+| `tests/test_ingest/test_archive.py` | Tests for the shared archiving helpers (ADR-0007 layout, collision suffix, SHA256 dedup, `register_source_file`). | Create |
 | `tests/test_ingest/test_edf.py` | Tests for the EDF+ TAL parser and ResMed code extraction (synthetic EDF+D bytes). | Create |
 | `tests/test_ingest/test_cpap.py` | Tests for PLD parsing, night assembly, AHI computation, Store write, idempotency. | Create |
 | `tests/test_ingest/conftest.py` | Shared pytest fixtures: synthetic EDF-C (PLD-like) and EDF+D (EVE-like) byte generators. | Create |
 
-**Why split `_edf.py` from `cpap.py`**: `_edf.py` holds format-level primitives (TAL parsing, code extraction, archiving) that are independent of the CPAP domain model and the Store. `cpap.py` holds the domain logic (which signals matter, how to compute AHI, how to write `cpap_sessions`). This keeps each file focused and lets the EDF primitives be tested in isolation without touching the Store.
+**Why split `_edf.py` and `_archive.py` from `cpap.py`**: `_edf.py` holds EDF-format-level primitives (TAL parsing, ResMed code extraction) that are independent of the CPAP domain model and the Store. `_archive.py` holds the source-agnostic archiving primitives (SHA256, ADR-0007 layout, `register_source_file`) shared across all source types — the archiving functions are generic in `source_type`, not EDF-specific, so they live in `_archive.py` rather than `_edf.py`. `cpap.py` holds the domain logic (which signals matter, how to compute AHI, how to write `cpap_sessions`). This keeps each file focused and lets the primitives be tested in isolation without touching the Store.
 
 **Why `dispatch.py` separate from `cpap.py`**: dispatch is cross-cutting (will route to fit/sleep/heart/body later); CPAP is one source. Mixing them would make `cpap.py` aware of other sources it doesn't need to know about.
 
@@ -194,20 +196,26 @@ git commit -m "Add 0005_cpap_sessions migration (ADR-0010)"
 
 ---
 
-## Task 3: EDF primitives — ResMed code extraction and archiving
+## Task 3: Archiving primitives (`_archive.py`) and EDF primitives (`_edf.py`)
 
-This task creates the lowest-level helpers: extracting the ResMed 3-letter code from a filename, computing SHA256, and archiving a file per ADR-0007. These have no EDF-parsing complexity and can be tested with plain bytes.
+This task creates two low-level helper modules. First, the **shared archiving primitives** (`sha256_of`, `archive_source_file`, `register_source_file`) in `ingest/_archive.py` — these are source-agnostic and shared with HR/Sleep/Activity. Second, the **EDF-format primitives** (ResMed 3-letter code extraction) in `ingest/_edf.py` — these are CPAP/EDF-specific. Both have no parsing complexity and can be tested with plain bytes.
+
+**The archiving functions are shared across all source types (HR, Sleep, Activity); source-format-specific parsers stay in `_edf.py`.** EDF+ TAL parsing and the header-start-datetime helper are added to `_edf.py` in Task 4.
 
 **Files:**
-- Create: `src/somanex/ingest/_edf.py`
+- Create: `src/somanex/ingest/_archive.py` (shared archiving primitives)
+- Create: `src/somanex/ingest/_edf.py` (EDF-format primitives — ResMed code extraction only, to start)
+- Test: `tests/test_ingest/test_archive.py`
 - Test: `tests/test_ingest/test_edf.py`
 - Test helper (create directory): `tests/test_ingest/__init__.py` (empty) and `tests/test_ingest/conftest.py` (will grow in Task 4)
 
 **Interfaces:**
-- Produces:
-  - `resmed_code(filename: str) -> str | None` — returns `"PLD"`/`"EVE"`/`"BRP"`/`"SAD"`/`"CSL"` or `None`.
+- Produces (in `_archive.py` — shared, source-agnostic):
+  - `sha256_of(path: Path) -> str` — streaming SHA256 hex digest of a file.
   - `archive_source_file(src: Path, workspace: Path, source_type: str, earliest_dt: datetime) -> Path` — copies to `<workspace>/sources/<source_type>/<YYYY>/<original_filename>`, handling name collisions with `_<sha256[:8]>` suffix per ADR-0007. Returns the workspace-relative archive path.
   - `register_source_file(conn, source_type: str, archive_path: Path, sha256: str) -> tuple[int, bool]` — INSERTs into `source_files` if the SHA256 is new; returns `(source_file_id, was_new)`. If the SHA256 already exists, returns the existing id and `False`.
+- Produces (in `_edf.py` — EDF-format-specific):
+  - `resmed_code(filename: str) -> str | None` — returns `"PLD"`/`"EVE"`/`"BRP"`/`"SAD"`/`"CSL"` or `None`.
 
 - [ ] **Step 1: Create the test package scaffolding**
 
@@ -217,12 +225,12 @@ Create empty `tests/test_ingest/__init__.py`. Create `tests/test_ingest/conftest
 """Shared fixtures for ingest-layer tests (synthetic EDF generators)."""
 ```
 
-- [ ] **Step 2: Write the failing tests for `resmed_code`**
+- [ ] **Step 2: Write the failing tests for the shared archiving helpers**
 
-Create `tests/test_ingest/test_edf.py`:
+Create `tests/test_ingest/test_archive.py`:
 
 ```python
-"""Tests for EDF format primitives (ADR-0010, ADR-0007)."""
+"""Tests for shared source-file archiving helpers (ADR-0007, ADR-0001)."""
 
 from __future__ import annotations
 
@@ -231,27 +239,8 @@ from pathlib import Path
 
 import pytest
 
-from somanex.ingest._edf import archive_source_file, register_source_file, resmed_code
+from somanex.ingest._archive import archive_source_file, register_source_file, sha256_of
 from somanex.store.db import apply_migrations, connect
-
-
-def test_resmed_code_extracts_known_codes() -> None:
-    assert resmed_code("20260811_120005_SAD.edf") == "SAD"
-    assert resmed_code("20260811_222605_BRP.edf") == "BRP"
-    assert resmed_code("20260812_015721_PLD.edf") == "PLD"
-    assert resmed_code("20260811_120003_EVE.edf") == "EVE"
-    assert resmed_code("20260811_120003_CSL.edf") == "CSL"
-
-
-def test_resmed_code_returns_none_for_unknown() -> None:
-    assert resmed_code("random.edf") is None
-    assert resmed_code("20260811_120005_XXX.edf") is None
-    assert resmed_code("not-an-edf.txt") is None
-
-
-def test_resmed_code_ignores_crc_sidecar() -> None:
-    # .crc files share the naming pattern but are not EDF payloads.
-    assert resmed_code("20260811_120005_SAD.crc") is None
 
 
 def test_archive_uses_year_subfolder(tmp_path: Path) -> None:
@@ -312,50 +301,36 @@ def test_register_source_file_inserts_and_returns_id(tmp_path: Path) -> None:
     assert was_new2 is False
 ```
 
-- [ ] **Step 3: Run tests to verify they fail**
+- [ ] **Step 3: Run the archive tests to verify they fail**
 
-Run: `uv run pytest tests/test_ingest/test_edf.py -v`
-Expected: import error (`No module named 'somanex.ingest._edf'`).
+Run: `uv run pytest tests/test_ingest/test_archive.py -v`
+Expected: import error (`No module named 'somanex.ingest._archive'`).
 
-- [ ] **Step 4: Implement `_edf.py`**
+- [ ] **Step 4: Implement `_archive.py`**
 
-Create `src/somanex/ingest/_edf.py`:
+Create `src/somanex/ingest/_archive.py`:
 
 ```python
-"""EDF format primitives shared across CPAP ingest (ADR-0010, ADR-0007).
+"""Source-agnostic archiving primitives (ADR-0007, ADR-0001).
 
-This module is pure: no Store access except ``register_source_file`` (which
-takes a connection). EDF+ TAL parsing lives here too (Task 4 adds it).
+Every source type archives its Source Files under
+``<workspace>/sources/<source_type>/<YYYY>/<original_filename>`` with a
+``_<sha256[:8]>`` collision suffix (ADR-0007). These helpers are shared across
+all ``ingest/<name>.py`` modules (CPAP, HR, Sleep, Activity); no domain logic
+lives here. EDF-format-specific parsing lives in ``ingest/_edf.py``.
 """
 
 from __future__ import annotations
 
 import hashlib
-import re
 import shutil
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-VALID_CODES = frozenset({"PLD", "EVE", "BRP", "SAD", "CSL"})
-
-# Matches filenames like "20260811_120005_PLD.edf".
-_RESMED_RE = re.compile(r"^\d{8}_\d{6}_([A-Z]{3})\.edf$")
-
-
-def resmed_code(filename: str) -> str | None:
-    """Return the ResMed 3-letter code (``PLD``/``EVE``/...) or ``None``.
-
-    Returns ``None`` for ``.crc`` sidecars and unrecognized names.
-    """
-    m = _RESMED_RE.match(filename)
-    if m is None:
-        return None
-    code = m.group(1)
-    return code if code in VALID_CODES else None
-
 
 def sha256_of(path: Path) -> str:
+    """Streaming SHA256 hex digest of a file."""
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
@@ -407,21 +382,100 @@ def register_source_file(
     return int(cur.lastrowid), True
 ```
 
-- [ ] **Step 5: Run tests to verify they pass**
+- [ ] **Step 5: Run the archive tests to verify they pass**
+
+Run: `uv run pytest tests/test_ingest/test_archive.py -v`
+Expected: 4 passed.
+
+- [ ] **Step 6: Write the failing tests for the EDF primitives (`resmed_code`)**
+
+Create `tests/test_ingest/test_edf.py`:
+
+```python
+"""Tests for EDF format primitives (ADR-0010)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from somanex.ingest._edf import resmed_code
+
+
+def test_resmed_code_extracts_known_codes() -> None:
+    assert resmed_code("20260811_120005_SAD.edf") == "SAD"
+    assert resmed_code("20260811_222605_BRP.edf") == "BRP"
+    assert resmed_code("20260812_015721_PLD.edf") == "PLD"
+    assert resmed_code("20260811_120003_EVE.edf") == "EVE"
+    assert resmed_code("20260811_120003_CSL.edf") == "CSL"
+
+
+def test_resmed_code_returns_none_for_unknown() -> None:
+    assert resmed_code("random.edf") is None
+    assert resmed_code("20260811_120005_XXX.edf") is None
+    assert resmed_code("not-an-edf.txt") is None
+
+
+def test_resmed_code_ignores_crc_sidecar() -> None:
+    # .crc files share the naming pattern but are not EDF payloads.
+    assert resmed_code("20260811_120005_SAD.crc") is None
+```
+
+- [ ] **Step 7: Run the EDF tests to verify they fail**
 
 Run: `uv run pytest tests/test_ingest/test_edf.py -v`
-Expected: 8 passed.
+Expected: import error (`No module named 'somanex.ingest._edf'`).
 
-- [ ] **Step 6: Lint and type-check**
+- [ ] **Step 8: Implement `_edf.py`**
 
-Run: `uv run ruff check src/somanex/ingest/_edf.py tests/test_ingest/test_edf.py && uv run ruff format --check src/somanex/ingest/_edf.py tests/test_ingest/test_edf.py && uv run mypy src/somanex/ingest/_edf.py`
+Create `src/somanex/ingest/_edf.py`:
+
+```python
+"""EDF format primitives shared across CPAP ingest (ADR-0010).
+
+This module is pure: no Store access. Archiving primitives (SHA256,
+archive-path layout, ``register_source_file``) live in the shared
+``ingest/_archive.py`` (they are source-agnostic, not EDF-specific).
+EDF+ TAL parsing is added here in Task 4.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+VALID_CODES = frozenset({"PLD", "EVE", "BRP", "SAD", "CSL"})
+
+# Matches filenames like "20260811_120005_PLD.edf".
+_RESMED_RE = re.compile(r"^\d{8}_\d{6}_([A-Z]{3})\.edf$")
+
+
+def resmed_code(filename: str) -> str | None:
+    """Return the ResMed 3-letter code (``PLD``/``EVE``/...) or ``None``.
+
+    Returns ``None`` for ``.crc`` sidecars and unrecognized names.
+    """
+    m = _RESMED_RE.match(filename)
+    if m is None:
+        return None
+    code = m.group(1)
+    return code if code in VALID_CODES else None
+```
+
+- [ ] **Step 9: Run the EDF tests to verify they pass**
+
+Run: `uv run pytest tests/test_ingest/test_edf.py -v`
+Expected: 3 passed.
+
+- [ ] **Step 10: Lint and type-check**
+
+Run: `uv run ruff check src/somanex/ingest/_archive.py src/somanex/ingest/_edf.py tests/test_ingest/test_archive.py tests/test_ingest/test_edf.py && uv run ruff format --check src/somanex/ingest/_archive.py src/somanex/ingest/_edf.py tests/test_ingest/test_archive.py tests/test_ingest/test_edf.py && uv run mypy src/somanex/ingest/_archive.py src/somanex/ingest/_edf.py`
 Expected: clean.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 11: Commit**
 
 ```bash
-git add src/somanex/ingest/_edf.py tests/test_ingest/__init__.py tests/test_ingest/conftest.py tests/test_ingest/test_edf.py
-git commit -m "Add EDF primitives: ResMed code extraction, archiving (ADR-0007)"
+git add src/somanex/ingest/_archive.py src/somanex/ingest/_edf.py tests/test_ingest/__init__.py tests/test_ingest/conftest.py tests/test_ingest/test_archive.py tests/test_ingest/test_edf.py
+git commit -m "Add shared archiving primitives + EDF ResMed code extraction (ADR-0007, ADR-0010)"
 ```
 
 ---
@@ -704,7 +758,7 @@ Also add the missing `from datetime import timezone` to the imports at the top o
 - [ ] **Step 5: Run tests to verify they pass**
 
 Run: `uv run pytest tests/test_ingest/test_edf.py -v`
-Expected: all tests pass (13 total: 8 from Task 3 + 5 new).
+Expected: all tests pass (8 total: 3 from Task 3 + 5 new).
 
 - [ ] **Step 6: Lint and type-check**
 
@@ -1433,13 +1487,12 @@ Append to `src/somanex/ingest/cpap.py`:
 ```python
 import sqlite3
 
-from somanex.ingest._edf import (
+from somanex.ingest._archive import (
     archive_source_file,
-    parse_edf_plus_annotations,
     register_source_file,
-    resmed_code,
     sha256_of,
 )
+from somanex.ingest._edf import parse_edf_plus_annotations, resmed_code
 
 
 def _upsert_session(conn: sqlite3.Connection, dto: CpapSessionDTO) -> int:
@@ -1761,7 +1814,7 @@ git commit -m "Add ingest dispatch layer and wire CLI (ADR-0010)"
 
 In `AGENTS.md`, find the "Status: pre-alpha" sentence (around line 26). Update it to reflect that CPAP ingest is now implemented:
 
-> **Status: pre-alpha.** The Store layer (`store/db.py`, migration runner) and the CPAP ingest layer (`ingest/cpap.py`, `ingest/_edf.py`, `ingest/dispatch.py`) are implemented; other sources (HR, Sleep, Activity, Body/OCR) and the `analyze`/`query`/`mcp` layers remain documented stubs.
+> **Status: pre-alpha.** The Store layer (`store/db.py`, migration runner) and the CPAP ingest layer (`ingest/cpap.py`, `ingest/_archive.py`, `ingest/_edf.py`, `ingest/dispatch.py`) are implemented; other sources (HR, Sleep, Activity, Body/OCR) and the `analyze`/`query`/`mcp` layers remain documented stubs.
 
 - [ ] **Step 2: Verify no CONTEXT.md term changes are needed**
 
