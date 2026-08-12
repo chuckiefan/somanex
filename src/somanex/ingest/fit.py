@@ -23,8 +23,9 @@ from datetime import datetime
 from typing import Literal
 
 import fitdecode
+import msgpack
 
-from somanex.ingest._fit_frames import semicircles_to_deg
+from somanex.ingest._fit_frames import datetime_to_epoch_s, semicircles_to_deg
 
 DeviceClass = Literal["apple_watch", "magene"]
 
@@ -109,3 +110,100 @@ def _parse_records(record_msgs: Iterable[fitdecode.FitDataMessage]) -> RawRecord
         rec.temperature.append(_opt_float(msg, "temperature"))
         rec.grade.append(_opt_float(msg, "grade"))
     return rec
+
+
+@dataclass(frozen=True)
+class StreamData:
+    """One stream's BLOB plus its summary values, ready for Store insert."""
+
+    field: str
+    blob: bytes
+    value_mean: float | None
+    value_max: float | None
+    value_min: float | None
+    sample_count: int
+
+
+# (field_name, RawRecords attribute) pairs for scalar streams.
+# Speed/altitude are stored under plain names regardless of enhanced_* source.
+_SCALAR_STREAMS: list[tuple[str, str]] = [
+    ("heart_rate", "heart_rate"),
+    ("speed", "speed"),
+    ("altitude", "altitude"),
+    ("cadence", "cadence"),
+    ("temperature", "temperature"),
+    ("grade", "grade"),
+]
+
+
+def _build_scalar_stream(
+    field_name: str, values: list[float | None], timestamps: list[datetime]
+) -> StreamData | None:
+    """Build a scalar stream; return None if all values are null.
+
+    Skips timestamps where the value is null (partial-null fields keep only
+    their present samples); emits no stream at all for fully-null fields.
+    """
+    pairs = [
+        (datetime_to_epoch_s(ts), v)
+        for ts, v in zip(timestamps, values, strict=True)
+        if v is not None
+    ]
+    if not pairs:
+        return None
+    nums = [v for _, v in pairs]
+    blob = msgpack.packb(pairs, use_bin_type=True)
+    return StreamData(
+        field=field_name,
+        blob=blob,
+        value_mean=sum(nums) / len(nums),
+        value_max=max(nums),
+        value_min=min(nums),
+        sample_count=len(nums),
+    )
+
+
+def _build_gps_stream(records: RawRecords) -> StreamData | None:
+    """Build the merged gps stream; return None if no complete samples.
+
+    Only timestamps where BOTH lat AND lon are non-null form a sample; records
+    missing either are skipped (ADR-0009). GPS is preserved verbatim.
+    """
+    triples = [
+        (datetime_to_epoch_s(ts), lat, lon)
+        for ts, lat, lon in zip(records.timestamps, records.lat, records.lon, strict=True)
+        if lat is not None and lon is not None
+    ]
+    if not triples:
+        return None
+    blob = msgpack.packb(triples, use_bin_type=True)
+    return StreamData(
+        field="gps",
+        blob=blob,
+        value_mean=None,  # no meaningful average latitude
+        value_max=None,
+        value_min=None,
+        sample_count=len(triples),
+    )
+
+
+def build_streams(records: RawRecords) -> list[StreamData]:
+    """Build the per-field streams from raw records (pillars 1, 2, 3).
+
+    Fields with all-null samples are omitted entirely (no null-placeholder
+    rows). GPS is a single merged stream. Speed/altitude are named plainly
+    regardless of whether the source was the ``enhanced_*`` variant.
+    """
+    streams: list[StreamData] = []
+
+    gps = _build_gps_stream(records)
+    for field_name, attr in _SCALAR_STREAMS:
+        s = _build_scalar_stream(field_name, getattr(records, attr), records.timestamps)
+        if s is not None:
+            streams.append(s)
+    if gps is not None:
+        # Insert gps right after heart_rate for a readable field order
+        # (matches the ADR-0009 Consequences stream order).
+        hr_idx = next((i for i, s in enumerate(streams) if s.field == "heart_rate"), -1)
+        streams.insert(hr_idx + 1, gps)
+    return streams
