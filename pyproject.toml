@@ -31,6 +31,7 @@ dependencies = [
     "typer>=0.12.0",
     "msgpack>=1.0.0",
     "fitdecode>=0.3.0",
+    "pyedflib>=0.1.42",
 ]
 
 [project.optional-dependencies]
@@ -95,7 +96,7 @@ files = ["src/somanex"]
 
 [[tool.mypy.overrides]]
 # Loosen checks on third-party libs that ship no stubs.
-module = ["fitdecode.*", "msgpack.*"]
+module = ["fitdecode.*", "msgpack.*", "pyedflib.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
