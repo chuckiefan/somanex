@@ -25,9 +25,10 @@ planned) through the Model Context Protocol. Local-first: data never leaves the
 user's machine. Apache 2.0.
 
 **Status: pre-alpha.** The Store layer (`store/db.py`, migration runner) and the
-Heart Rate Sample ingest layer (`ingest/heart.py`, `ingest/_archive.py`,
-`ingest/dispatch.py`) are implemented; other sources (Sleep, Activity, CPAP,
-Body/OCR) and the `analyze`/`query`/`mcp` layers remain documented stubs.
+Heart Rate Sample (`ingest/heart.py`) and Sleep Session (`ingest/sleep.py`)
+ingest layers — plus the shared `ingest/_archive.py` and `ingest/dispatch.py` —
+are implemented; other sources (Activity, CPAP, Body/OCR) and the
+`analyze`/`query`/`mcp` layers remain documented stubs.
 
 ## Commands
 
