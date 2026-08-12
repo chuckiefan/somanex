@@ -10,9 +10,11 @@ Before any non-trivial change, read:
 - [`CONTEXT.md`](CONTEXT.md) — the domain glossary. All code, docs, and PRs use
   these terms (Activity, Stream, CPAP Session, Workspace, OCR, etc.). Do not
   use synonyms; if you need a new term, add it here.
-- [`docs/adr/`](docs/adr) — architectural decisions and their rationale. Five
-  ADRs cover the Store, server shape, workspace model, migrations, and the
-  analysis/LLM boundary. Cite the relevant ADR when a change touches its area.
+- [`docs/adr/`](docs/adr) — architectural decisions and their rationale. ADRs
+  0001–0005 cover the architecture (Store, server shape, workspace model,
+  migrations, analysis/LLM boundary); ADRs 0006–0010 cover per-source storage
+  (Heart Rate, archive layout, Sleep, Activity, CPAP). Cite the relevant ADR
+  when a change touches its area.
 
 ## What this project is
 
@@ -41,7 +43,8 @@ green.
 
 ## Architecture — layer rules (ADR-0002)
 
-Four strictly downward-only layers, plus two outward-facing packages:
+Strictly downward-only layers, plus two outward-facing packages. ``ingest`` and
+``ocr`` are side-feeders that write into ``store``:
 
 ```
 cli / mcp  ← entry points (protocol / user boundary)
@@ -50,9 +53,9 @@ analyze    ← deterministic health reasoning, theme-organized, cross-source
     ↓
 query      ← thin reads over the Store, one module per Source domain
     ↓
-store      ← SQLite (WAL) + Source File archive; the only writer is ingest
-    ↑
-ingest     ← parse Source Files → Store; idempotent by SHA256 (ADR-0001)
+store      ← SQLite (WAL) + Source File archive; the only writers are ingest/ocr
+    ↑           ↑
+ingest        ocr   ← parse Source Files / OCR results → Store
 ```
 
 - **Layers depend only downward.** Never import `analyze` from `query`, never
@@ -62,9 +65,13 @@ ingest     ← parse Source Files → Store; idempotent by SHA256 (ADR-0001)
 - **`analyze` is deterministic** (ADR-0005). Rules and statistics only. The LLM
   narrates results; it never reasons about raw measurements or makes health
   judgments. Every analyze-tool result carries `DISCLAIMER` from
-  `analyze/training.py`.
+  `analyze/__init__.py`.
 - **ingest is idempotent** (ADR-0001): SHA256 is the dedup key. Source Files are
   archived verbatim on disk and never mutated.
+- **`ocr` is a separate-step writer** (Q18): it runs via `somanex ocr` after
+  `ingest` has archived an image, and writes reviewed structured results into
+  the Store. Like `ingest`, it depends on `store` only — never on `query` or
+  `analyze`.
 - **Adding a new Source type** = a new `ingest/<name>.py` module + its own SQL
   migration + table. Do not build a generic `measurements` catch-all table
   (CONTEXT.md "Extensibility for future Source types").

@@ -84,6 +84,11 @@ sample-level (merge).
 
 ## Schema (migration `0003_sleep_session.sql`)
 
+Note: migration `0003_sleep_session.sql` is reserved by this ADR (migration
+numbers follow ADR order: 0006→0002, 0008→0003, 0009→0004, 0010→0005). The
+`.sql` file is created when this source is implemented; it does not yet exist
+on disk.
+
 ```sql
 CREATE TABLE sleep_sessions (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,

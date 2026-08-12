@@ -47,6 +47,10 @@ sources/
 logs/
 *.fit
 *.FIT
+*.edf
+*.EDF
+*.crc
+*.CRC
 
 # --- sample_datas/ (real exports for dev-time format analysis) ---
 # Dev-only drop zone for real health data exports used to drive ingest

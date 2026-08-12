@@ -86,7 +86,117 @@ def _load_migrations() -> list[dict[str, Any]]:
     return migrations
 
 
+def _split_sql(sql: str) -> list[str]:
+    """Split a migration script into individual ``;``-terminated statements.
+
+    A small scanner that recognizes the three SQL constructs which can hide a
+    ``;`` so it is **not** mistaken for a statement terminator:
+
+    * ``--`` line comments (run to end of line),
+    * ``/* ... */`` block comments,
+    * ``'...'`` string literals (with ``''`` escapes).
+
+    A ``;`` outside those constructs ends a statement.
+
+    NOTE: This is still not a full SQL parser — it does not understand
+    procedural bodies (e.g. ``BEGIN ... END;`` in triggers), where an
+    *inner* ``;`` is a real terminator that this scanner would split on.
+    That is acceptable here because the project's migrations are simple
+    ``CREATE TABLE`` / ``CREATE INDEX`` DDL (ADR-0004). If a future
+    migration needs procedural SQL, split it into ``;``-free steps or
+    migrate to Alembic (per ADR-0004's evolution triggers).
+    """
+    statements: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        # Line comment: -- ... end of line.
+        if ch == "-" and nxt == "-":
+            j = sql.find("\n", i)
+            if j == -1:
+                buf.append(sql[i:])
+                i = n
+            else:
+                buf.append(sql[i : j + 1])
+                i = j + 1
+            continue
+
+        # Block comment: /* ... */ (no nesting in SQLite).
+        if ch == "/" and nxt == "*":
+            j = sql.find("*/", i + 2)
+            end = (j + 2) if j != -1 else n
+            buf.append(sql[i:end])
+            i = end
+            continue
+
+        # String literal: '...' with '' as an escaped quote.
+        if ch == "'":
+            buf.append(ch)
+            i += 1
+            while i < n:
+                buf.append(sql[i])
+                if sql[i] == "'" and i + 1 < n and sql[i + 1] == "'":
+                    buf.append(sql[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if i > 0 and sql[i - 1] == "'":
+                    break
+            continue
+
+        # Statement terminator.
+        if ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
 def _run_migration(conn: sqlite3.Connection, migration: dict[str, Any]) -> None:
-    with conn:  # transaction
-        conn.executescript(migration["sql"])
+    """Apply one migration's DDL and record it in ``schema_migrations``.
+
+    The DDL and the tracking ``INSERT`` run in a single transaction so they
+    commit or roll back together (ADR-0004: "applies all pending migrations
+    in order, in a transaction").
+
+    Two subtleties force a hand-managed transaction rather than the obvious
+    ``with conn: conn.executescript(...)`` shape:
+
+    * ``conn.executescript`` issues an implicit ``COMMIT`` before running,
+      which commits the DDL immediately and leaves the tracking ``INSERT``
+      in its own transaction. A failed INSERT (disk full, PK collision)
+      would then leave the schema change applied but untracked, so the next
+      ``apply_migrations`` would re-apply the migration.
+    * Python's ``sqlite3`` legacy transaction handling (the default
+      ``isolation_level``) auto-opens a transaction only before DML
+      (``INSERT``/``UPDATE``/``DELETE``), **not** before DDL. So even
+      ``conn.execute("CREATE TABLE ...")`` inside a ``with conn:`` block
+      would auto-commit the DDL and defeat the rollback.
+
+    We therefore issue an explicit ``BEGIN`` up front, run each statement
+    via ``conn.execute``, then the tracking ``INSERT``, and ``COMMIT`` once.
+    Any exception triggers ``ROLLBACK`` and re-raises.
+    """
+    conn.execute("BEGIN")
+    try:
+        for stmt in _split_sql(migration["sql"]):
+            conn.execute(stmt)
         conn.execute("INSERT INTO schema_migrations (id) VALUES (?)", (migration["id"],))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise

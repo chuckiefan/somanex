@@ -54,7 +54,7 @@ def ingest(
 def ocr(
     path: str = typer.Argument(..., help="Archived Body Measurement image."),
 ) -> None:
-    """Run OCR on an archived Body Measurement image (ADR-0005, Q18).
+    """Run OCR on an archived Body Measurement image (Q18).
 
     OCR is a separate step from ingest: ``ingest`` only archives the image;
     this command performs recognition, allows re-runs and human review,

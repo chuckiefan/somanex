@@ -18,9 +18,12 @@ Use **hand-written, sequentially-numbered SQL migration files**:
 ```
 src/somanex/store/migrations/
 ├── 0001_init.sql
-├── 0002_cpap_sessions.sql
+├── 0002_<next_source>.sql   # number assigned at implementation time
 └── ...
 ```
+
+Migration numbers are assigned in implementation order, not ADR order; ADRs
+reserve numbers via their Schema section notes.
 
 - A `schema_migrations` table in the DB records which migrations have been
   applied (id + applied timestamp).

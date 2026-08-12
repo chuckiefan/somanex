@@ -2,7 +2,7 @@
 
 Ingest for this source is **archive-only**: it stores the original image
 verbatim and records its existence, but performs no parsing. Structured
-extraction happens in a separate ``somanex ocr`` step (ADR-0005, Q18),
+extraction happens in a separate ``somanex ocr`` step (Q18),
 which allows re-runs and human review before anything enters the Store.
 """
 

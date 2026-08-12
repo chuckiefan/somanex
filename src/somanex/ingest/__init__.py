@@ -5,7 +5,7 @@ convention (Q17). The layer is the only writer to the Store besides migrations.
 
 Modules:
     fit    — Activity data from bike computers / Strava (.fit)
-    sleep  — AutoSleep JSON
+    sleep  — AutoSleep CSV
     heart  — HeartWatch exports
     cpap   — ResMed AirSense 10 exports
     body   — 薄荷健康 (Boohee) body-measurement images (archive-only; OCR is

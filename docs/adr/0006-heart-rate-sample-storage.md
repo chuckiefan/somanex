@@ -74,6 +74,11 @@ full traceability — the original CSVs remain on disk and re-parseable
 
 ## Schema (migration `0002_heart_rate_sample.sql`)
 
+Note: the migration filename `0002_heart_rate_sample.sql` is reserved by this
+ADR per the convention that migration numbers follow ADR design order
+(0006→0002, 0008→0003, 0009→0004, 0010→0005). The `.sql` file itself is created
+when this source is implemented; it does not yet exist on disk.
+
 ```sql
 CREATE TABLE heart_rate_sessions (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

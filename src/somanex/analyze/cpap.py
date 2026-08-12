@@ -8,6 +8,8 @@ judgment (ADR-0005).
 
 from __future__ import annotations
 
+from somanex.analyze import DISCLAIMER  # noqa: F401  (referenced in docstring; used by future impl)
+
 
 def analyze_cpap_tuning() -> dict[str, object]:
     """Compute CPAP tuning recommendations from recent sessions.

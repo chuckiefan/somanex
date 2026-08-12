@@ -14,13 +14,13 @@
 -- Registry of every ingested Source File. Idempotency key is sha256 (ADR-0001).
 CREATE TABLE IF NOT EXISTS source_files (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    source_type   TEXT    NOT NULL,           -- 'fit' | 'sleep' | 'cpap' | 'body' | ...
+    source_type   TEXT    NOT NULL,           -- 'fit' | 'heart' | 'sleep' | 'cpap' | 'body' | ...
     path          TEXT    NOT NULL,           -- relative to workspace
     sha256        TEXT    NOT NULL UNIQUE,    -- content hash; idempotency key
     ingested_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
--- One recorded exercise session from a .fit file (ride / run / walk).
+-- One recorded Activity from a .fit file (ride / run / walk).
 CREATE TABLE IF NOT EXISTS activities (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     source_file_id INTEGER NOT NULL REFERENCES source_files(id),
@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS activities (
     total_distance_m REAL
 );
 
--- A single high-frequency channel within an Activity (GPS / power / HR / cadence).
+-- A single high-frequency Stream within an Activity (GPS / power / HR / cadence).
 CREATE TABLE IF NOT EXISTS streams (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     activity_id   INTEGER NOT NULL REFERENCES activities(id),

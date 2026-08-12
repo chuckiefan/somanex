@@ -92,6 +92,11 @@ are null for Apple Watch Activities. This mirrors ADR-0008's principle —
 
 ## Schema (migration `0004_activity_extensions.sql`)
 
+Note: migration `0004_activity_extensions.sql` is reserved by this ADR
+(migration numbers follow ADR order: 0006→0002, 0008→0003, 0009→0004,
+0010→0005). The `.sql` file is created when this source is implemented; it does
+not yet exist on disk.
+
 The `ALTER TABLE` statements above. The existing `activities` / `streams` /
 `stream_summaries` tables from `0001_init.sql` are otherwise unchanged.
 

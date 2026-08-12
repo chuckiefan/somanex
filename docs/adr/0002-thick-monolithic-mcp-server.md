@@ -26,12 +26,14 @@ analyze              ← derived insight (training load, CPAP tuning)
 query                ← read access to the Store
         ↓
 store                ← SQLite + Source File archive
-        ↑
-ingest               ← parse Source Files → Store (idempotent)
+        ↑           ↑
+ingest         ocr   ← parse Source Files / OCR results → Store (idempotent)
 ```
 
 Layers depend only downward. MCP tool handlers are thin wrappers over the
-analyze/query layer; no business logic lives in the protocol layer.
+analyze/query layer; no business logic lives in the protocol layer. ``ocr``
+shares the same dependency rule as ``ingest`` — it writes to ``store`` only,
+as a separate-step sibling of ingest (Q18).
 
 ## Considered Options
 

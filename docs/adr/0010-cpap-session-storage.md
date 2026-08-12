@@ -139,7 +139,7 @@ The provenance rows are fully replaced on each ingest of a given night
 files contributing to a night is recomputed wholesale from the current
 `YYYYMMDD/` directory contents.
 
-## Schema (migration `0002_cpap_sessions.sql`)
+## Schema (migration `0005_cpap_sessions.sql`)
 
 ```sql
 -- CPAP Session storage (ADR-0010).
@@ -197,12 +197,12 @@ CREATE INDEX IF NOT EXISTS idx_cpap_sessions_date ON cpap_sessions(session_date)
 ```
 
 The migration is forward-only and uses `CREATE TABLE IF NOT EXISTS` per
-ADR-0004. It is numbered `0002` because, although ADRs 0006/0008/0009 *describe*
-migrations `0002_heart_rate_sample.sql`, `0003_sleep_session.sql`, and
-`0004_activity_extensions.sql`, none of those `.sql` files exist yet; CPAP is
-the first Source to be implemented and takes the lowest available number. If
-those ADRs are subsequently implemented, they will need to renumber or
-otherwise reconcile.
+ADR-0004. It is numbered `0005` following the convention that migration numbers
+track ADR design order — ADR-0006 → `0002_heart_rate_sample.sql`,
+ADR-0008 → `0003_sleep_session.sql`, ADR-0009 → `0004_activity_extensions.sql`,
+and this ADR-0010 → `0005_cpap_sessions.sql`. The `.sql` file itself is created
+at implementation time and does not yet exist on disk; the number is reserved
+here so per-source migrations land in a stable, predictable sequence.
 
 ## Considered Options
 
