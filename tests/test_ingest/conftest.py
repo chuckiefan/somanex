@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import fitdecode
+import numpy as np
+import pyedflib
 from fitdecode.utils import compute_crc
 
 from somanex.ingest._fit_frames import build_data_message
@@ -438,3 +440,88 @@ def write_synthetic_eve_edf(
         f.write(sig_hdr_1)
         for rec in records:
             f.write(rec)
+
+
+# ---------------------------------------------------------------------------
+# EDF+C (PLD) synthetic generator via pyedflib
+#
+# Unlike the hand-assembled EVE bytes above, PLD files are continuous EDF+C
+# and ARE accepted by pyedflib. The reader path in ``ingest/cpap.py`` uses
+# ``pyedflib.EdfReader``, so the fixture uses ``pyedflib.EdfWriter`` to produce
+# a valid EDF+C file with the 9 derived signal channels labelled ``<NAME>.2s``
+# (0.5 Hz, matching real ResMed PLD exports — ADR-0010).
+# ---------------------------------------------------------------------------
+
+
+def write_synthetic_pld_edf(
+    path: Path,
+    *,
+    duration_s: int = 600,
+    start_dd_mm_yy: str = "11.08.26",
+    start_hh_mm_ss: str = "22.26.05",
+    signals: dict[str, np.ndarray] | None = None,
+) -> None:
+    """Write a minimal EDF+C file mimicking a ResMed PLD segment.
+
+    ``signals`` maps signal label (without the ``.2s`` suffix, e.g. ``"MaskPress"``)
+    to a 1-D array of physical values at 0.5 Hz. If omitted, all 9 standard PLD
+    signals are written with realistic physical ranges. Each array is padded or
+    truncated to ``duration_s * 0.5`` samples so it matches the file duration
+    regardless of the caller's array length.
+
+    The start date/time strings use the ResMed EDF header format
+    (``dd.mm.yy`` / ``hh.mm.ss``); the 2-digit year is interpreted as 20xx.
+    """
+    if signals is None:
+        # 0.5 Hz for `duration_s` seconds, with realistic physical ranges.
+        n = duration_s // 2
+        signals = {
+            "MaskPress": np.full(n, 5.0),
+            "Press": np.full(n, 7.0),
+            "EprPress": np.full(n, 4.0),
+            "Leak": np.zeros(n),
+            "RespRate": np.full(n, 16.0),
+            "TidVol": np.full(n, 0.4),
+            "MinVent": np.full(n, 6.0),
+            "Snore": np.zeros(n),
+            "FlowLim": np.zeros(n),
+        }
+
+    fs = 0.5
+    n_samples = int(duration_s * fs)  # samples per channel (truncated)
+
+    dd, mm, yy = start_dd_mm_yy.split(".")
+    hh, mi, ss = start_hh_mm_ss.split(".")
+    start_dt = datetime(2000 + int(yy), int(mm), int(dd), int(hh), int(mi), int(ss))
+
+    writer = pyedflib.EdfWriter(
+        str(path), n_channels=len(signals), file_type=pyedflib.FILETYPE_EDFPLUS
+    )
+    writer.setStartdatetime(start_dt)
+
+    headers: list[dict[str, Any]] = []
+    arrays: list[np.ndarray] = []
+    for label, arr in signals.items():
+        # phys_min/max must differ (pyedflib asserts this); widen to at least
+        # ±1.0 so all-zero channels (Leak, FlowLim) are still representable.
+        headers.append(
+            {
+                "label": f"{label}.2s",
+                "sample_frequency": fs,
+                "physical_max": float(max(arr.max(), 1.0)),
+                "physical_min": float(min(arr.min(), -1.0)),
+                "digital_max": 32767,
+                "digital_min": -32768,
+                "dimension": "",
+                "transducer": "",
+                "prefilter": "",
+            }
+        )
+        out = np.asarray(arr, dtype=np.float64)
+        out = np.pad(out, (0, n_samples - out.size)) if out.size < n_samples else out[:n_samples]
+        arrays.append(np.ascontiguousarray(out))
+    writer.setSignalHeaders(headers)
+    # writeSamples lays out all channels across every datarecord (pyedflib picks
+    # a 2s datarecord for 0.5 Hz, so one sample per record, n_samples records).
+    writer.writeSamples(arrays)
+    writer.close()
