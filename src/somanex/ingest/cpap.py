@@ -9,20 +9,21 @@ files for a night, merges multiple record segments into one ``cpap_sessions``
 row per natural day, and writes the Store. BRP/SAD/CSL are archived but not
 parsed (ADR-0010 Decision §2).
 
-This file currently implements PLD parsing only. Night assembly
-(``_assemble_night``) and the Store write are added by later tasks.
+This file currently implements PLD parsing and night assembly
+(``_assemble_night``). The Store write is added by a later task.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pyedflib
 
-from somanex.ingest._edf import edf_header_start_datetime
+from somanex.ingest._edf import CpapEvent, edf_header_start_datetime
 
 # Maps PLD signal labels (minus the ".2s" suffix) to CpapSegment field names.
 # The 9 derived channels (ADR-0010): mask pressure, treatment pressure, EPR
@@ -93,4 +94,173 @@ def _parse_pld(path: Path) -> CpapSegment:
         start_utc=start_utc,
         duration_s=duration_s,
         **defaults,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Night assembly
+#
+# Merge one night's PLD segments (one ResMed SD-card directory typically yields
+# one PLD file, but EDF+D can carry several discontinuous record segments) and
+# EVE events into a single CpapSessionDTO that maps 1:1 onto ``cpap_sessions``
+# (minus id/updated_at). AHI, pressure/leak/respiratory stats and snore count
+# are computed here from the pooled sample arrays (ADR-0010).
+# ---------------------------------------------------------------------------
+
+# PLD ``Snore.2s`` is a per-sample intensity in [0, 1]; samples strictly above
+# this threshold count toward ``snore_count`` (ADR-0010 Open Questions).
+SNORE_THRESHOLD = 0.1
+
+
+@dataclass(frozen=True)
+class CpapSessionDTO:
+    """Assembled per-night values mapping 1:1 onto ``cpap_sessions`` columns.
+
+    Field names and types mirror the table (migration 0005) minus ``id`` and
+    ``updated_at``. Times are ISO-8601 UTC strings; ``session_date`` is the
+    local-tz calendar date of the earliest segment start (Q16: cross-source
+    alignment uses the workspace date, not UTC).
+    """
+
+    session_date: str  # 'YYYY-MM-DD', local tz of earliest segment start
+    started_at: str  # ISO-8601 UTC, earliest segment start
+    ended_at: str  # ISO-8601 UTC, latest segment end
+    usage_minutes: int
+    ahi: float | None
+    obstructive_count: int
+    central_count: int
+    hypopnea_count: int
+    total_event_count: int
+    pressure_set: float | None
+    pressure_p95: float | None
+    pressure_max: float | None
+    epr_pressure: float | None
+    leak_median: float | None
+    leak_p95: float | None
+    leak_max: float | None
+    resp_rate_median: float | None
+    tidal_vol_median: float | None
+    minute_vent_median: float | None
+    snore_count: int
+    flow_limit_p95: float | None
+
+
+def _fmt_utc(dt: datetime) -> str:
+    """Format a UTC-aware datetime as the store's ISO-8601 string.
+
+    Produces ``YYYY-MM-DDTHH:MM:SS.mmmZ`` (millisecond precision, ``Z`` suffix)
+    matching the ``updated_at`` DEFAULT in migrations 0003/0005.
+    """
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def _mode(values: np.ndarray) -> float | None:
+    """Most common value, rounded to 1 decimal. ``None`` for empty input.
+
+    Implements the ``pressure_set`` rule (ADR-0010 Open Question): the device
+    baseline is the mode of ``MaskPress.2s``. ``np.unique`` is used instead of
+    ``np.bincount`` so non-integer physical values (after 1-decimal rounding)
+    work without an extra scaling step; ties resolve to the lowest value, which
+    is harmless because real MaskPress baselines are stable.
+    """
+    if values.size == 0:
+        return None
+    rounded = np.round(values, 1)
+    uniq, counts = np.unique(rounded, return_counts=True)
+    return float(uniq[int(np.argmax(counts))])
+
+
+def _pct(values: np.ndarray, q: float) -> float | None:
+    """``q``-th percentile, or ``None`` for empty input."""
+    if values.size == 0:
+        return None
+    return float(np.percentile(values, q))
+
+
+def _median(values: np.ndarray) -> float | None:
+    """Median, or ``None`` for empty input."""
+    if values.size == 0:
+        return None
+    return float(np.median(values))
+
+
+def _assemble_night(
+    segments: list[CpapSegment], events: list[CpapEvent], local_tz: ZoneInfo
+) -> CpapSessionDTO:
+    """Merge one night's PLD segments and EVE events into a per-night DTO.
+
+    - ``session_date`` is the local-tz calendar date of the earliest segment.
+    - ``started_at``/``ended_at`` bracket the earliest start and the latest
+      ``start + duration`` across segments, as ISO-8601 UTC strings.
+    - ``usage_minutes`` is the sum of segment durations, in whole minutes.
+    - ``ahi`` is ``total_event_count / (usage_minutes / 60)``; ``None`` when
+      there are no events or no usage (the divisor is undefined in both cases).
+    - Pressure, leak and respiratory stats are computed via numpy over the
+      sample arrays concatenated across segments.
+
+    Raises ``ValueError`` if ``segments`` is empty — a night must have at least
+    one PLD segment.
+    """
+    if not segments:
+        raise ValueError("cannot assemble a night with zero segments")
+
+    started_utc = min(s.start_utc for s in segments)
+    last_seg = max(segments, key=lambda s: s.start_utc)
+    ended_utc = last_seg.start_utc + timedelta(seconds=last_seg.duration_s)
+
+    usage_minutes = sum(s.duration_s for s in segments) // 60
+    session_date = started_utc.astimezone(local_tz).strftime("%Y-%m-%d")
+
+    # Pool each signal across segments (skip empty arrays so concatenate works).
+    def _pool(field: str) -> np.ndarray:
+        arrays = [getattr(s, field) for s in segments]
+        non_empty = [a for a in arrays if a.size > 0]
+        return np.concatenate(non_empty) if non_empty else np.empty(0)
+
+    mask_press = _pool("mask_press")
+    leak = _pool("leak")
+    epr = _pool("epr_press")
+    resp_rate = _pool("resp_rate")
+    tid_vol = _pool("tid_vol")
+    min_vent = _pool("min_vent")
+    snore = _pool("snore")
+    flow_lim = _pool("flow_lim")
+
+    # Apnea event counts by EVE annotation text.
+    obstructive = sum(1 for e in events if e.text == "Obstructive Apnea")
+    central = sum(1 for e in events if e.text == "Central Apnea")
+    hypopnea = sum(1 for e in events if e.text == "Hypopnea")
+    total = obstructive + central + hypopnea
+
+    # AHI is undefined when there are no events to count, or no usage to divide
+    # by (ADR-0010): in either case the store column stays NULL.
+    if total == 0 or usage_minutes <= 0:
+        ahi: float | None = None
+    else:
+        ahi = total / (usage_minutes / 60.0)
+
+    snore_count = int(np.count_nonzero(snore > SNORE_THRESHOLD)) if snore.size else 0
+
+    return CpapSessionDTO(
+        session_date=session_date,
+        started_at=_fmt_utc(started_utc),
+        ended_at=_fmt_utc(ended_utc),
+        usage_minutes=usage_minutes,
+        ahi=ahi,
+        obstructive_count=obstructive,
+        central_count=central,
+        hypopnea_count=hypopnea,
+        total_event_count=total,
+        pressure_set=_mode(mask_press),
+        pressure_p95=_pct(mask_press, 95),
+        pressure_max=float(mask_press.max()) if mask_press.size else None,
+        epr_pressure=_median(epr),
+        leak_median=_median(leak),
+        leak_p95=_pct(leak, 95),
+        leak_max=float(leak.max()) if leak.size else None,
+        resp_rate_median=_median(resp_rate),
+        tidal_vol_median=_median(tid_vol),
+        minute_vent_median=_median(min_vent),
+        snore_count=snore_count,
+        flow_limit_p95=_pct(flow_lim, 95),
     )
