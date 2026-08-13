@@ -23,6 +23,7 @@ from somanex.ingest.cpap import (
     _parse_pld,
     ingest_night,
 )
+from somanex.ingest.dispatch import dispatch
 from somanex.store.db import apply_migrations, connect
 from tests.test_ingest.conftest import write_synthetic_eve_edf, write_synthetic_pld_edf
 
@@ -342,3 +343,55 @@ def test_ingest_night_provenance_links_session_to_source_files(tmp_path: Path) -
     ).fetchall()
     # Should link to both the PLD and EVE source files.
     assert len(prov) >= 2
+
+
+# ---------------------------------------------------------------------------
+# Dispatch (dispatch -> ingest_night)
+#
+# The dispatcher walks a CPAP directory tree of YYYYMMDD/ subdirectories and
+# also accepts a single .edf file (its parent is treated as the night dir).
+# ---------------------------------------------------------------------------
+
+
+def test_dispatch_walks_cpap_directory_tree(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    root = tmp_path / "cpap_root"
+    for dirname in ("20260810", "20260811"):
+        d = root / dirname
+        d.mkdir(parents=True)
+        # session_date comes from the EDF header start date (ADR-0010), not the
+        # directory name, so each night's PLD must carry its own start date.
+        start_dd_mm_yy = f"{dirname[6:8]}.{dirname[4:6]}.{dirname[2:4]}"
+        write_synthetic_pld_edf(
+            d / f"{dirname}_222605_PLD.edf",
+            duration_s=3600,
+            start_dd_mm_yy=start_dd_mm_yy,
+        )
+
+    n = dispatch(root, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+    assert n == 2
+    rows = conn.execute("SELECT session_date FROM cpap_sessions ORDER BY session_date").fetchall()
+    assert [r["session_date"] for r in rows] == ["2026-08-10", "2026-08-11"]
+
+
+def test_dispatch_single_edf_file_is_routed_to_cpap(tmp_path: Path) -> None:
+    # A single PLD file: dispatch treats its parent as the date dir and ingests
+    # it. (Useful for `somanex ingest path/to/one.edf`.)
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    d = tmp_path / "20260811"
+    d.mkdir()
+    edf = d / "20260811_222605_PLD.edf"
+    write_synthetic_pld_edf(edf, duration_s=3600)
+
+    n = dispatch(edf, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+    assert n == 1

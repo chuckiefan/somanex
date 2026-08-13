@@ -16,14 +16,15 @@ Sleep (AutoSleep) is OPT-IN by name so it does not swallow Heart Rate CSVs:
   ``.../sleep/`` or ``.../sleep_root/``) -> Sleep (recursive ``.csv`` walk).
 
 Heart Rate (``.csv``) remains the DEFAULT for any other CSV file or CSV
-directory. CPAP (EDF directories) is a parallel source; its branch raises
-``NotImplementedError`` until the CPAP plan lands. Other sources (body)
-likewise stub out. See ADR-0009 (Activity), ADR-0008 (Sleep), ADR-0006 (Heart
-Rate).
+directory. CPAP (EDF) routes by its distinct ``YYYYMMDD/`` directory layout —
+a single ``.edf`` file, a ``YYYYMMDD/`` directory, or a parent of them
+(ADR-0010). Other sources (body) remain stubs. See ADR-0009 (Activity),
+ADR-0008 (Sleep), ADR-0006 (Heart Rate), ADR-0010 (CPAP).
 """
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -52,6 +53,33 @@ def _looks_like_heartwatch_csv(path: Path) -> bool:
     ``parse_heartwatch_csv`` (header check); this is just a routing hint.
     """
     return path.is_file() and path.suffix.lower() == ".csv"
+
+
+# CPAP (EDF) routing helpers (ADR-0010). ResMed exports one ``YYYYMMDD/``
+# directory per night, holding ``<date>_<time>_<CODE>.edf`` files (PLD/EVE
+# parsed; BRP/SAD/CSL archived only) plus ``.crc`` sidecars.
+_CPAP_DATE_DIR_RE = re.compile(r"^\d{8}$")
+
+
+def _is_cpap_date_dir(path: Path) -> bool:
+    """A CPAP per-night directory is named ``YYYYMMDD`` (ResMed SD-card layout)."""
+    return path.is_dir() and _CPAP_DATE_DIR_RE.match(path.name) is not None
+
+
+def _has_edf_files(path: Path) -> bool:
+    """True if ``path`` is a directory containing at least one ``.edf`` file."""
+    return path.is_dir() and any(path.glob("*.edf"))
+
+
+def _looks_like_cpap_tree(path: Path) -> bool:
+    """A directory is a CPAP tree if it is itself a ``YYYYMMDD`` dir with EDF
+    files, or it contains ``YYYYMMDD/`` subdirectories that each hold EDF files.
+    """
+    if _is_cpap_date_dir(path) and _has_edf_files(path):
+        return True
+    return path.is_dir() and any(
+        _is_cpap_date_dir(sub) and _has_edf_files(sub) for sub in path.iterdir()
+    )
 
 
 def _ingest_fit_tree(root: Path, conn: sqlite3.Connection, workspace: Path) -> int:
@@ -92,6 +120,32 @@ def _ingest_heart_tree(
     return total
 
 
+def _ingest_cpap_nights(
+    root: Path, conn: sqlite3.Connection, workspace: Path, local_tz: ZoneInfo
+) -> int:
+    """Ingest CPAP nights under ``root``; return the count of sessions written.
+
+    ``root`` may itself be a ``YYYYMMDD/`` directory (one night) or a parent of
+    ``YYYYMMDD/`` subdirectories (each a night). A night whose directory has no
+    PLD segment yields ``ingest_night == 0`` and is not counted.
+    """
+    from somanex.ingest.cpap import ingest_night
+
+    if _is_cpap_date_dir(root) and _has_edf_files(root):
+        nights = [root]
+    else:
+        nights = [
+            sub for sub in sorted(root.iterdir()) if _is_cpap_date_dir(sub) and _has_edf_files(sub)
+        ]
+
+    count = 0
+    for night in nights:
+        sid = ingest_night(night, conn, workspace, local_tz)
+        if sid > 0:
+            count += 1
+    return count
+
+
 def dispatch(path: Path, conn: sqlite3.Connection, workspace: Path, local_tz: ZoneInfo) -> int:
     """Route ``path`` to the appropriate ingest module; return sessions ingested.
 
@@ -107,7 +161,8 @@ def dispatch(path: Path, conn: sqlite3.Connection, workspace: Path, local_tz: Zo
       * a directory with any ``sleep`` path component -> Sleep (recursive walk).
 
     Heart Rate: any other single ``.csv`` or a directory containing CSVs.
-    CPAP: a directory of EDF files (not yet implemented here).
+    CPAP: a single ``.edf`` file, a ``YYYYMMDD/`` directory, or a parent of
+    such directories (ADR-0010).
     """
     # Activity (.fit): single file. Distinct extension — no routing collision
     # with the Sleep/Heart CSV branches below. Aliased import keeps the Activity
@@ -145,8 +200,13 @@ def dispatch(path: Path, conn: sqlite3.Connection, workspace: Path, local_tz: Zo
     if path.is_dir() and any(path.rglob("*.csv")):
         return _ingest_heart_tree(path, conn, workspace, local_tz)
 
-    # CPAP and other sources: not wired by this plan.
-    if path.is_dir() and (any(path.glob("*.edf")) or any(path.rglob("*.edf"))):
-        raise NotImplementedError("CPAP ingest is implemented by the CPAP plan.")
+    # CPAP (EDF): distinct extension / ``YYYYMMDD/`` directory layout — no
+    # collision with the .fit / .csv branches above. A single ``.edf`` file
+    # routes via its parent directory (treated as the night directory); a
+    # directory that looks like a CPAP tree walks its ``YYYYMMDD/`` subdirs.
+    if path.is_file() and path.suffix.lower() == ".edf":
+        return _ingest_cpap_nights(path.parent, conn, workspace, local_tz)
+    if _looks_like_cpap_tree(path):
+        return _ingest_cpap_nights(path, conn, workspace, local_tz)
 
     return 0
