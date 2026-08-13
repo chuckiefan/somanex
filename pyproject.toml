@@ -66,6 +66,11 @@ packages = ["src/somanex"]
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
+# Exclude non-source trees from lint AND format. ``docs/`` carries Markdown plan
+# notes whose fenced code blocks are reference material, not code to format;
+# letting ``ruff format`` rewrite them would churn the planning record and break
+# ``ruff format --check .`` in CI (AGENTS.md: the four checks must stay green).
+extend-exclude = ["docs"]
 
 [tool.ruff.lint]
 select = [

@@ -3,8 +3,8 @@
 ``fitdecode`` is read-only (no writer), so tests construct ``FitDataMessage``
 objects in memory via :func:`build_data_message`. This module also holds the
 unit conversions that both ingest (ADR-0009) and tests need: semicircles to
-degrees (FIT lat/lon), datetime to epoch seconds, and the Store's ISO-8601 UTC
-formatting (Q16).
+degrees (FIT lat/lon) and datetime to epoch seconds. The Store's ISO-8601 UTC
+formatter is shared across all sources in :mod:`somanex.ingest._time`.
 
 This module is FIT-format primitives only — no Store access, no domain logic
 about which fields become Streams (ADR-0002 layer rules).
@@ -12,7 +12,7 @@ about which fields become Streams (ADR-0002 layer rules).
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 import fitdecode
@@ -39,17 +39,6 @@ def datetime_to_epoch_s(dt: datetime) -> int:
     if dt.tzinfo is None:
         raise ValueError("datetime must be timezone-aware (UTC)")
     return int(dt.timestamp())
-
-
-def fmt_utc(dt: datetime) -> str:
-    """Format a UTC-aware datetime as the Store's ISO-8601 string.
-
-    Produces ``YYYY-MM-DDTHH:MM:SS.fffZ`` (millisecond precision, Q16).
-    """
-    if dt.tzinfo is None:
-        raise ValueError("datetime must be timezone-aware (UTC)")
-    dt_utc = dt.astimezone(tz=UTC)
-    return dt_utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt_utc.microsecond // 1000:03d}Z"
 
 
 # ``MESSAGE_TYPES`` is keyed by mesg_num (int); build a name lookup so callers

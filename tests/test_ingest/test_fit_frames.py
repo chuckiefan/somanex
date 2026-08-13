@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 from somanex.ingest._fit_frames import (
     SEMICIRCLES_TO_DEG,
     datetime_to_epoch_s,
-    fmt_utc,
     semicircles_to_deg,
 )
 from tests.test_ingest.conftest import make_record_msg, make_session_msg
@@ -36,16 +35,6 @@ def test_datetime_to_epoch_s_utc() -> None:
     # 1778532000 was incorrect; it corresponds to 2026-05-11T20:40:00Z. The
     # implementation uses standard int(dt.timestamp()).)
     assert datetime_to_epoch_s(dt) == 1786528800
-
-
-def test_fmt_utc_formats_iso8601_with_millis() -> None:
-    dt = datetime(2026, 8, 12, 10, 0, 0, tzinfo=UTC)
-    assert fmt_utc(dt) == "2026-08-12T10:00:00.000Z"
-
-
-def test_fmt_utc_includes_milliseconds() -> None:
-    dt = datetime(2026, 8, 12, 10, 0, 0, 123456, tzinfo=UTC)
-    assert fmt_utc(dt) == "2026-08-12T10:00:00.123Z"
 
 
 def test_make_record_msg_round_trips_fields() -> None:

@@ -28,7 +28,8 @@ import fitdecode
 import msgpack
 
 from somanex.ingest._archive import archive_source_file, register_source_file, sha256_of
-from somanex.ingest._fit_frames import datetime_to_epoch_s, fmt_utc, semicircles_to_deg
+from somanex.ingest._fit_frames import datetime_to_epoch_s, semicircles_to_deg
+from somanex.ingest._time import fmt_utc
 
 DeviceClass = Literal["apple_watch", "magene"]
 

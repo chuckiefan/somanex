@@ -32,6 +32,7 @@ from somanex.ingest._edf import (
     parse_edf_plus_annotations,
     resmed_code,
 )
+from somanex.ingest._time import fmt_utc
 
 # Maps PLD signal labels (minus the ".2s" suffix) to CpapSegment field names.
 # The 9 derived channels (ADR-0010): mask pressure, treatment pressure, EPR
@@ -153,15 +154,6 @@ class CpapSessionDTO:
     flow_limit_p95: float | None
 
 
-def _fmt_utc(dt: datetime) -> str:
-    """Format a UTC-aware datetime as the store's ISO-8601 string.
-
-    Produces ``YYYY-MM-DDTHH:MM:SS.mmmZ`` (millisecond precision, ``Z`` suffix)
-    matching the ``updated_at`` DEFAULT in migrations 0003/0005.
-    """
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
-
-
 def _mode(values: np.ndarray) -> float | None:
     """Most common value, rounded to 1 decimal. ``None`` for empty input.
 
@@ -251,8 +243,8 @@ def _assemble_night(
 
     return CpapSessionDTO(
         session_date=session_date,
-        started_at=_fmt_utc(started_utc),
-        ended_at=_fmt_utc(ended_utc),
+        started_at=fmt_utc(started_utc),
+        ended_at=fmt_utc(ended_utc),
         usage_minutes=usage_minutes,
         ahi=ahi,
         obstructive_count=obstructive,
@@ -363,6 +355,14 @@ def ingest_night(
     segment(s) and EVE events, assembles them into one per-night DTO, UPSERTs the
     ``cpap_sessions`` row, and writes provenance. Returns 0 (writing no session
     row) when the directory has no PLD segment to assemble.
+
+    Idempotency note (ADR-0001): unlike the single-file sources (heart/sleep/fit),
+    a CPAP night is a *directory* of several files, so there is no one SHA256 to
+    short-circuit on before parsing. File-level dedup still applies —
+    ``register_source_file`` skips re-archiving an unchanged EDF — so a re-ingest
+    re-parses but cannot duplicate rows (UPSERT on ``session_date`` + provenance
+    ``ON CONFLICT DO NOTHING``). A directory-level short-circuit (skip re-parse
+    when every file is unchanged) is deferred; nights are few and files small.
     """
     segments: list[CpapSegment] = []
     events: list[CpapEvent] = []

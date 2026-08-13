@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 import msgpack
 
 from somanex.ingest._archive import archive_source_file, register_source_file, sha256_of
+from somanex.ingest._time import fmt_utc
 
 # Empirical threshold (ADR-0006 Context): 95% of real inter-sample gaps are
 # under 15 min; > 15 min separates "wearing" from "charging/off-wrist".
@@ -154,17 +155,12 @@ class SessionBlob:
     bpm_max: float | None
 
 
-def _fmt_utc_iso(dt: datetime) -> str:
-    """Format a UTC-aware datetime as the store's ISO-8601 millisecond string."""
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
-
-
 def encode_session_blob(session: HeartSession) -> SessionBlob:
     """Build the MessagePack BLOB and inline bpm summary for one session.
 
     The BLOB layout is ``[(ts_iso_utc, bpm, category), ...]`` (ADR-0006 §2).
     """
-    tuples = [(_fmt_utc_iso(s.ts_utc), s.bpm, s.category) for s in session.samples]
+    tuples = [(fmt_utc(s.ts_utc), s.bpm, s.category) for s in session.samples]
     bpms = [s.bpm for s in session.samples]
     count = len(bpms)
     return SessionBlob(
@@ -187,8 +183,8 @@ def _load_overlapping_samples(
     """Return ``{ts_iso: HeartSample}`` for every existing session overlapping
     the ``[min_ts, max_ts]`` span. Decodes BLOBs lazily.
     """
-    min_iso = _fmt_utc_iso(min_ts)
-    max_iso = _fmt_utc_iso(max_ts)
+    min_iso = fmt_utc(min_ts)
+    max_iso = fmt_utc(max_ts)
     # Sessions whose [started_at, ended_at] intersects [min_iso, max_iso].
     rows = conn.execute(
         "SELECT blob FROM heart_rate_sessions WHERE started_at <= ? AND ended_at >= ?",
@@ -210,7 +206,7 @@ def _dedup_last_write_wins(
     """Merge existing samples with incoming; incoming wins on timestamp clash."""
     merged = dict(existing)
     for s in incoming:
-        merged[_fmt_utc_iso(s.ts_utc)] = s
+        merged[fmt_utc(s.ts_utc)] = s
     return merged
 
 
@@ -237,8 +233,8 @@ def _upsert_session(
         " bpm_mean = excluded.bpm_mean, bpm_min = excluded.bpm_min, "
         " bpm_max = excluded.bpm_max",
         (
-            _fmt_utc_iso(session.started_at),
-            _fmt_utc_iso(session.ended_at),
+            fmt_utc(session.started_at),
+            fmt_utc(session.ended_at),
             _local_date(session.started_at, local_tz),
             blob.blob,
             blob.sample_count,
@@ -249,7 +245,7 @@ def _upsert_session(
     )
     row = conn.execute(
         "SELECT id FROM heart_rate_sessions WHERE started_at = ?",
-        (_fmt_utc_iso(session.started_at),),
+        (fmt_utc(session.started_at),),
     ).fetchone()
     assert row is not None  # we just inserted it
     return int(row["id"])
@@ -309,14 +305,14 @@ def ingest_file(path: Path, conn: sqlite3.Connection, workspace: Path, local_tz:
     merged = _dedup_last_write_wins(existing_samples, new_samples)
 
     # Re-segment the merged set; write each session + provenance.
-    incoming_ts_set = {_fmt_utc_iso(s.ts_utc) for s in new_samples}
+    incoming_ts_set = {fmt_utc(s.ts_utc) for s in new_samples}
     sessions = segment_into_sessions(list(merged.values()))
     written = 0
     for session in sessions:
         blob = encode_session_blob(session)
         session_id = _upsert_session(conn, session, blob, local_tz)
         # Count how many of THIS file's samples landed in this session.
-        kept = sum(1 for s in session.samples if _fmt_utc_iso(s.ts_utc) in incoming_ts_set)
+        kept = sum(1 for s in session.samples if fmt_utc(s.ts_utc) in incoming_ts_set)
         if kept > 0:
             _upsert_provenance(conn, session_id, source_file_id, kept)
         written += 1

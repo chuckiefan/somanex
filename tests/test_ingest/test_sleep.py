@@ -293,9 +293,9 @@ def test_ingest_file_archives_csv_under_year_subfolder(tmp_path: Path) -> None:
 
 
 def test_ingest_file_idempotent_on_re_run_unchanged_file(tmp_path: Path) -> None:
-    # Re-ingesting the SAME file content is a no-op: SHA256 dedup means no new
-    # source_file row, and the UPSERT overwrites sleep_sessions with identical
-    # values. The night row count stays at 1.
+    # Re-ingesting the SAME file content short-circuits at the file level
+    # (SHA256 dedup) before parsing — a TRUE no-op. The night row and the
+    # single source_file row are unchanged.
     workspace, conn = _workspace_and_conn(tmp_path)
     p = tmp_path / "sleep.csv"
     write_synthetic_autosleep_csv(p, rows=[_one_night_row()])
@@ -303,7 +303,8 @@ def test_ingest_file_idempotent_on_re_run_unchanged_file(tmp_path: Path) -> None
     conn.commit()
     n2 = ingest_file(p, conn, workspace, LOCAL_TZ)
     conn.commit()
-    assert n1 == 1 and n2 == 1
+    assert n1 == 1
+    assert n2 == 0  # SHA256 dedup short-circuits the re-ingest (no re-parse)
     rows = conn.execute("SELECT * FROM sleep_sessions").fetchall()
     assert len(rows) == 1
     sf = conn.execute("SELECT COUNT(*) AS n FROM source_files").fetchone()["n"]

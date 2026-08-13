@@ -38,6 +38,7 @@ from somanex.ingest._archive import (
     register_source_file,
     sha256_of,
 )
+from somanex.ingest._time import fmt_utc
 
 # Authoritative Chinese-header -> schema-column mapping. Keys are the REAL
 # AutoSleep column header strings (verified against ADR-0008 `was <chinese>`
@@ -180,8 +181,7 @@ def _parse_local_to_utc(raw: str, local_tz: ZoneInfo) -> str:
     if "T" not in s:
         s = s.replace(" ", "T")
     dt = datetime.fromisoformat(s).replace(tzinfo=local_tz)
-    dt_utc = dt.astimezone(UTC)
-    return dt_utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt_utc.microsecond // 1000:03d}Z"
+    return fmt_utc(dt)
 
 
 def parse_autosleep_csv(path: Path, local_tz: ZoneInfo) -> list[SleepSessionDTO]:
@@ -329,17 +329,23 @@ def ingest_file(
 ) -> int:
     """Archive + parse + UPSERT one AutoSleep CSV; return nights written.
 
-    The file is always archived and registered (even if it yields zero nights,
-    e.g. an all-empty export) so its SHA256 is tracked for idempotency. Returns
-    the count of nights actually written — each UPSERT counts once, including
-    overwrites of an existing night.
+    Returns 0 (and writes nothing) if the file's SHA256 is already registered —
+    a TRUE no-op that does not even parse the CSV (file-level idempotency,
+    ADR-0001, matching the Heart Rate ingest). Otherwise the file is archived
+    and registered (even if it yields zero nights, e.g. an all-empty export) so
+    its SHA256 is tracked, and each night is UPSERTed once.
 
     The caller owns ``conn`` and is responsible for ``commit()``/rollback; this
     function issues writes only.
     """
+    digest = sha256_of(csv_path)
+    # File-level dedup short-circuit BEFORE parsing (ADR-0001).
+    existing = conn.execute("SELECT id FROM source_files WHERE sha256 = ?", (digest,)).fetchone()
+    if existing is not None:
+        return 0
+
     dtos = parse_autosleep_csv(csv_path, local_tz)
     earliest_dt = datetime(_earliest_year(dtos), 1, 1, tzinfo=UTC) if dtos else datetime.now(tz=UTC)
-    digest = sha256_of(csv_path)
     archive_rel = archive_source_file(csv_path, workspace, "sleep", earliest_dt)
     source_file_id, _ = register_source_file(conn, "sleep", archive_rel, digest)
 
