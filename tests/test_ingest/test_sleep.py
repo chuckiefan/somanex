@@ -476,3 +476,21 @@ def test_dispatch_ignores_non_csv_files(tmp_path: Path) -> None:
     n = dispatch(root, conn, workspace, LOCAL_TZ)
     conn.commit()
     assert n == 1
+
+
+def test_dispatch_skips_corrupt_sleep_csv_and_continues(tmp_path: Path) -> None:
+    # A corrupt AutoSleep CSV (a non-empty but unparseable bedtime) makes
+    # _parse_local_to_utc raise; the walker must skip it and still ingest the
+    # good CSV rather than aborting the whole directory.
+    workspace, conn = _workspace_and_conn(tmp_path)
+    root = tmp_path / "sleep_root"
+    root.mkdir()
+    write_synthetic_autosleep_csv(
+        root / "bad.csv", rows=[_one_night_row(**{"入睡时间": "not-a-date"})]
+    )
+    write_synthetic_autosleep_csv(
+        root / "good.csv", rows=[_one_night_row(**{"ISO8601": "2026-08-12"})]
+    )
+    n = dispatch(root, conn, workspace, LOCAL_TZ)
+    conn.commit()
+    assert n == 1  # good CSV ingested; corrupt one skipped

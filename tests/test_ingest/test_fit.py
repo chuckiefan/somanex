@@ -491,3 +491,19 @@ def test_dispatch_ignores_non_fit_files(tmp_path: Path) -> None:
     n = dispatch(root, conn, workspace, ZoneInfo("UTC"))
     conn.commit()
     assert n == 0  # no crash, non-fit files ignored
+
+
+def test_dispatch_skips_corrupt_fit_file(tmp_path: Path) -> None:
+    # A corrupt .fit (garbage bytes) makes fitdecode raise on parse; the walker
+    # must skip it instead of aborting the directory walk.
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    root = tmp_path / "fit_root"
+    root.mkdir()
+    (root / "corrupt.fit").write_bytes(b"not a fit file")
+    n = dispatch(root, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+    assert n == 0  # skipped, no crash

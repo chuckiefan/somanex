@@ -410,3 +410,20 @@ def test_dispatch_ignores_non_csv_in_heart_dir(tmp_path: Path) -> None:
     n = dispatch(heart_dir, conn, ws, ZoneInfo("UTC"))
     conn.commit()
     assert n == 1
+
+
+def test_dispatch_skips_corrupt_heart_csv_and_continues(tmp_path: Path) -> None:
+    # A corrupt HeartWatch CSV (missing the required 心率 header) makes
+    # parse_heartwatch_csv raise; the walker must skip it and still ingest the
+    # good CSV rather than aborting the whole directory.
+    ws, conn = _workspace(tmp_path)
+    heart_dir = tmp_path / "heart"
+    heart_dir.mkdir()
+    (heart_dir / "bad.csv").write_text("garbage,header\n1,2\n", encoding="utf-8")
+    make_heartwatch_csv(
+        heart_dir / "good.csv",
+        [("2026-08-11 22:00:00 +08:00", 60, "睡眠")],
+    )
+    n = dispatch(heart_dir, conn, ws, ZoneInfo("UTC"))
+    conn.commit()
+    assert n == 1  # good CSV ingested; corrupt one skipped
