@@ -21,8 +21,10 @@ from somanex.ingest.cpap import (
     CpapSegment,
     _assemble_night,
     _parse_pld,
+    ingest_night,
 )
-from tests.test_ingest.conftest import write_synthetic_pld_edf
+from somanex.store.db import apply_migrations, connect
+from tests.test_ingest.conftest import write_synthetic_eve_edf, write_synthetic_pld_edf
 
 
 def test_parse_pld_returns_segment_with_all_signals(tmp_path: Path) -> None:
@@ -220,3 +222,123 @@ def test_assemble_night_no_usage_yields_null_ahi() -> None:
     events = [CpapEvent(onset_s=0, duration_s=10, text="Hypopnea")]
     dto = _assemble_night([seg], events, ZoneInfo("UTC"))
     assert dto.ahi is None
+
+
+# ---------------------------------------------------------------------------
+# Store write (ingest_night)
+#
+# These tests drive the full archive → parse → assemble → UPSERT → provenance
+# pipeline against a real SQLite Store, using the synthetic EDF generators.
+# ---------------------------------------------------------------------------
+
+
+def _make_date_dir(tmp_path: Path, dirname: str) -> Path:
+    d = tmp_path / "cpap_root" / dirname
+    d.mkdir(parents=True)
+    return d
+
+
+def test_ingest_night_writes_one_session_row(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    d = _make_date_dir(tmp_path, "20260811")
+    write_synthetic_pld_edf(d / "20260811_222605_PLD.edf", duration_s=3600)
+    write_synthetic_eve_edf(
+        d / "20260811_222605_EVE.edf",
+        events=[(100, 10, "Obstructive Apnea"), (200, 10, "Hypopnea")],
+    )
+
+    session_id = ingest_night(d, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+    assert session_id > 0
+    row = conn.execute("SELECT * FROM cpap_sessions WHERE id = ?", (session_id,)).fetchone()
+    assert row["session_date"] == "2026-08-11"
+    assert row["usage_minutes"] == 60
+    assert row["total_event_count"] == 2
+    assert row["ahi"] == pytest.approx(2.0, abs=0.01)  # 2 events / 1 hour
+
+
+def test_ingest_night_archives_all_edf_and_crc_files(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    d = _make_date_dir(tmp_path, "20260811")
+    write_synthetic_pld_edf(d / "20260811_222605_PLD.edf", duration_s=600)
+    # A CRC sidecar and a BRP file: both must be archived, BRP not parsed.
+    (d / "20260811_222605_PLD.crc").write_bytes(b"\x01\x02")
+    (d / "20260811_222605_BRP.edf").write_bytes(b"\x00" * 1024)  # opaque
+
+    ingest_night(d, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+
+    # source_files should have 3 rows: PLD.edf, PLD.crc, BRP.edf
+    rows = conn.execute(
+        "SELECT path FROM source_files WHERE source_type = 'cpap' ORDER BY path"
+    ).fetchall()
+    paths = [r["path"] for r in rows]
+    assert any(p.endswith("PLD.edf") for p in paths)
+    assert any(p.endswith("PLD.crc") for p in paths)
+    assert any(p.endswith("BRP.edf") for p in paths)
+
+
+def test_ingest_night_idempotent_on_re_run(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    d = _make_date_dir(tmp_path, "20260811")
+    write_synthetic_pld_edf(d / "20260811_222605_PLD.edf", duration_s=3600)
+
+    sid1 = ingest_night(d, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+    sid2 = ingest_night(d, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+
+    assert sid1 == sid2  # same session row (UPSERT on session_date)
+    rows = conn.execute("SELECT * FROM cpap_sessions").fetchall()
+    assert len(rows) == 1  # still exactly one row
+    # source_files deduped by SHA256
+    sf_count = conn.execute("SELECT COUNT(*) AS n FROM source_files").fetchone()["n"]
+    assert sf_count == 1
+
+
+def test_ingest_night_skips_directory_with_no_pld(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    d = _make_date_dir(tmp_path, "20260811")
+    write_synthetic_eve_edf(d / "20260811_222605_EVE.edf", events=[])
+    # No PLD, no segments => no session row.
+    sid = ingest_night(d, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+    assert sid == 0
+    rows = conn.execute("SELECT * FROM cpap_sessions").fetchall()
+    assert rows == []
+
+
+def test_ingest_night_provenance_links_session_to_source_files(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    d = _make_date_dir(tmp_path, "20260811")
+    write_synthetic_pld_edf(d / "20260811_222605_PLD.edf", duration_s=600)
+    write_synthetic_eve_edf(d / "20260811_222605_EVE.edf", events=[])
+
+    sid = ingest_night(d, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+    prov = conn.execute(
+        "SELECT source_file_id FROM cpap_session_sources WHERE session_id = ?",
+        (sid,),
+    ).fetchall()
+    # Should link to both the PLD and EVE source files.
+    assert len(prov) >= 2

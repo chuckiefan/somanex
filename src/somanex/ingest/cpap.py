@@ -9,21 +9,29 @@ files for a night, merges multiple record segments into one ``cpap_sessions``
 row per natural day, and writes the Store. BRP/SAD/CSL are archived but not
 parsed (ADR-0010 Decision §2).
 
-This file currently implements PLD parsing and night assembly
-(``_assemble_night``). The Store write is added by a later task.
+The full pipeline is implemented here: PLD parsing (``_parse_pld``), night
+assembly (``_assemble_night``), and the Store write (``ingest_night`` with
+UPSERT + provenance). EVE TAL annotation parsing lives in ``ingest/_edf.py``.
 """
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pyedflib
 
-from somanex.ingest._edf import CpapEvent, edf_header_start_datetime
+from somanex.ingest._archive import archive_source_file, register_source_file, sha256_of
+from somanex.ingest._edf import (
+    CpapEvent,
+    edf_header_start_datetime,
+    parse_edf_plus_annotations,
+    resmed_code,
+)
 
 # Maps PLD signal labels (minus the ".2s" suffix) to CpapSegment field names.
 # The 9 derived channels (ADR-0010): mask pressure, treatment pressure, EPR
@@ -264,3 +272,124 @@ def _assemble_night(
         snore_count=snore_count,
         flow_limit_p95=_pct(flow_lim, 95),
     )
+
+
+# ---------------------------------------------------------------------------
+# Store write
+#
+# Persist one assembled night as a single ``cpap_sessions`` row (UPSERT on
+# ``session_date``: last write wins, matching the ADR-0008 precedent), then link
+# every archived source file (PLD, EVE, BRP, .crc sidecars) to it via
+# ``cpap_session_sources``. Idempotency at the file level is handled by
+# ``source_files.sha256`` dedup in ``register_source_file`` (ADR-0001).
+# ---------------------------------------------------------------------------
+
+
+def _upsert_session(conn: sqlite3.Connection, dto: CpapSessionDTO) -> int:
+    """INSERT ... ON CONFLICT(session_date) DO UPDATE; return the row id.
+
+    On re-ingest of the same night the newer assembled values overwrite the
+    older (last-write-wins), and ``updated_at`` is bumped by its DEFAULT.
+    """
+    cols = [
+        "session_date",
+        "started_at",
+        "ended_at",
+        "usage_minutes",
+        "ahi",
+        "obstructive_count",
+        "central_count",
+        "hypopnea_count",
+        "total_event_count",
+        "pressure_set",
+        "pressure_p95",
+        "pressure_max",
+        "epr_pressure",
+        "leak_median",
+        "leak_p95",
+        "leak_max",
+        "resp_rate_median",
+        "tidal_vol_median",
+        "minute_vent_median",
+        "snore_count",
+        "flow_limit_p95",
+    ]
+    placeholders = ", ".join("?" for _ in cols)
+    values = [getattr(dto, c) for c in cols]
+    updates = ", ".join(f"{c} = excluded.{c}" for c in cols if c != "session_date")
+
+    conn.execute(
+        f"INSERT INTO cpap_sessions ({', '.join(cols)}) "
+        f"VALUES ({placeholders}) "
+        f"ON CONFLICT(session_date) DO UPDATE SET {updates}",
+        values,
+    )
+    row = conn.execute(
+        "SELECT id FROM cpap_sessions WHERE session_date = ?", (dto.session_date,)
+    ).fetchone()
+    assert row is not None  # the UPSERT above just guaranteed this row exists
+    return int(row["id"])
+
+
+def _upsert_provenance(
+    conn: sqlite3.Connection, session_id: int, source_file_ids: list[int]
+) -> None:
+    """Link the session to its source files, preserving the original ingested_at.
+
+    Uses ``ON CONFLICT DO NOTHING`` so a re-ingest does not overwrite the first
+    provenance timestamp (better traceability than the ADR-0010 literal
+    "DELETE then INSERT"). Stale links for files no longer in the directory are
+    retained as history; the caller is responsible for ``conn.commit()``.
+    """
+    for sf_id in source_file_ids:
+        conn.execute(
+            "INSERT INTO cpap_session_sources (session_id, source_file_id) "
+            "VALUES (?, ?) "
+            "ON CONFLICT(session_id, source_file_id) DO NOTHING",
+            (session_id, sf_id),
+        )
+
+
+def ingest_night(
+    date_dir: Path, conn: sqlite3.Connection, workspace: Path, local_tz: ZoneInfo
+) -> int:
+    """Process one ``YYYYMMDD/`` directory; return the ``cpap_sessions.id``, or 0.
+
+    Archives and registers every ``.edf`` and ``.crc`` file in ``date_dir``
+    (BRP/SAD/CSL and sidecars are archived but not parsed). Parses the PLD
+    segment(s) and EVE events, assembles them into one per-night DTO, UPSERTs the
+    ``cpap_sessions`` row, and writes provenance. Returns 0 (writing no session
+    row) when the directory has no PLD segment to assemble.
+    """
+    segments: list[CpapSegment] = []
+    events: list[CpapEvent] = []
+    source_file_ids: list[int] = []
+
+    # Sort for deterministic ordering; .edf first then .crc sidecars.
+    for path in sorted(date_dir.glob("*.edf")) + sorted(date_dir.glob("*.crc")):
+        # .crc sidecars and non-ResMed names resolve to code=None; still archived.
+        code = resmed_code(path.name)
+        digest = sha256_of(path)
+        # Archive-path year comes from the leading YYYYMMDD of the filename;
+        # fall back to a safe sentinel for names that don't match that shape.
+        try:
+            earliest_year = int(path.name[:4])
+        except ValueError:
+            earliest_year = 2000
+        earliest_dt = datetime(earliest_year, 1, 1, tzinfo=UTC)
+        archive_rel = archive_source_file(path, workspace, "cpap", earliest_dt)
+        sf_id, _ = register_source_file(conn, "cpap", archive_rel, digest)
+        source_file_ids.append(sf_id)
+
+        if code == "PLD":
+            segments.append(_parse_pld(path))
+        elif code == "EVE":
+            events.extend(parse_edf_plus_annotations(path))
+
+    if not segments:
+        return 0
+
+    dto = _assemble_night(segments, events, local_tz)
+    session_id = _upsert_session(conn, dto)
+    _upsert_provenance(conn, session_id, source_file_ids)
+    return session_id
