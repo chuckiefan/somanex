@@ -395,3 +395,68 @@ def test_dispatch_single_edf_file_is_routed_to_cpap(tmp_path: Path) -> None:
     n = dispatch(edf, conn, workspace, ZoneInfo("UTC"))
     conn.commit()
     assert n == 1
+
+
+def test_dispatch_single_edf_in_plain_dir_still_ingests(tmp_path: Path) -> None:
+    # A single PLD whose parent is NOT a YYYYMMDD dir must still ingest: the
+    # parent is treated as the night dir (ingest_night globs *.edf regardless of
+    # the directory name). session_date comes from the EDF header, not the dir.
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    plain = tmp_path / "Downloads"
+    plain.mkdir()
+    write_synthetic_pld_edf(plain / "20260811_222605_PLD.edf", duration_s=3600)
+
+    n = dispatch(plain / "20260811_222605_PLD.edf", conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+    assert n == 1
+    rows = conn.execute("SELECT session_date FROM cpap_sessions").fetchall()
+    assert [r["session_date"] for r in rows] == ["2026-08-11"]
+
+
+def test_dispatch_cpap_tree_with_stray_csv_routes_to_cpap(tmp_path: Path) -> None:
+    # A CPAP tree containing a stray notes.csv must route to CPAP, not be
+    # hijacked by the Heart Rate (default CSV) branch.
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    root = tmp_path / "cpap_root"
+    night = root / "20260811"
+    night.mkdir(parents=True)
+    write_synthetic_pld_edf(night / "20260811_222605_PLD.edf", duration_s=3600)
+    (root / "notes.csv").write_text("hello,world\n1,2\n", encoding="utf-8")
+
+    n = dispatch(root, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+    assert n == 1
+    rows = conn.execute("SELECT session_date FROM cpap_sessions").fetchall()
+    assert [r["session_date"] for r in rows] == ["2026-08-11"]
+
+
+def test_dispatch_skips_corrupt_night_and_continues(tmp_path: Path) -> None:
+    # One night holds a corrupt (garbage) PLD that fails to parse; the batch
+    # must warn + skip it and still ingest the valid night rather than aborting.
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    root = tmp_path / "cpap_root"
+    bad = root / "20260810"
+    bad.mkdir(parents=True)
+    (bad / "20260810_222605_PLD.edf").write_bytes(b"\x00not an edf file")  # corrupt
+
+    good = root / "20260811"
+    good.mkdir(parents=True)
+    write_synthetic_pld_edf(good / "20260811_222605_PLD.edf", duration_s=3600)
+
+    n = dispatch(root, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+    assert n == 1  # only the valid night was written
+    rows = conn.execute("SELECT session_date FROM cpap_sessions ORDER BY session_date").fetchall()
+    assert [r["session_date"] for r in rows] == ["2026-08-11"]

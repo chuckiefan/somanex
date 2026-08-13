@@ -289,7 +289,9 @@ def _upsert_session(conn: sqlite3.Connection, dto: CpapSessionDTO) -> int:
     """INSERT ... ON CONFLICT(session_date) DO UPDATE; return the row id.
 
     On re-ingest of the same night the newer assembled values overwrite the
-    older (last-write-wins), and ``updated_at`` is bumped by its DEFAULT.
+    older (last-write-wins). ``updated_at`` is bumped explicitly because a
+    SQLite ``DEFAULT`` only applies on INSERT, not on the conflict path
+    (matching the ADR-0008 precedent in ``sleep._upsert_session``).
     """
     cols = [
         "session_date",
@@ -321,7 +323,8 @@ def _upsert_session(conn: sqlite3.Connection, dto: CpapSessionDTO) -> int:
     conn.execute(
         f"INSERT INTO cpap_sessions ({', '.join(cols)}) "
         f"VALUES ({placeholders}) "
-        f"ON CONFLICT(session_date) DO UPDATE SET {updates}",
+        f"ON CONFLICT(session_date) DO UPDATE SET {updates}, "
+        f"updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')",
         values,
     )
     row = conn.execute(

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -82,17 +83,33 @@ def _looks_like_cpap_tree(path: Path) -> bool:
     )
 
 
+def _warn_skip(source: str, path: Path, exc: BaseException) -> None:
+    """Emit a stderr warning that one item in a batch ingest was skipped.
+
+    A single malformed Source File must not abort an entire directory ingest:
+    the tree walkers catch per-item failures so the remaining items still
+    commit. The skipped file is archived (where archiving ran before the
+    failure) and re-tried on the next ingest.
+    """
+    sys.stderr.write(f"WARNING: skipped {source} {path}: {exc}\n")
+
+
 def _ingest_fit_tree(root: Path, conn: sqlite3.Connection, workspace: Path) -> int:
     """Walk ``root`` for ``.fit`` files and ingest each (ADR-0009).
 
     ``ingest.fit.ingest_file`` returns the new ``activities.id`` (0 = no-op for a
     SHA256-deduped file); only newly-written Activities (``id > 0``) are counted.
+    A corrupt ``.fit`` is warned about and skipped rather than aborting the batch.
     """
     from somanex.ingest.fit import ingest_file
 
     total = 0
     for fit_path in sorted(root.rglob("*.fit")):
-        aid = ingest_file(fit_path, conn, workspace)
+        try:
+            aid = ingest_file(fit_path, conn, workspace)
+        except Exception as exc:
+            _warn_skip("Activity", fit_path, exc)
+            continue
         if aid > 0:
             total += 1
     return total
@@ -105,7 +122,10 @@ def _ingest_sleep_tree(
 
     total = 0
     for csv_path in sorted(root.rglob("*.csv")):
-        total += ingest_file(csv_path, conn, workspace, local_tz)
+        try:
+            total += ingest_file(csv_path, conn, workspace, local_tz)
+        except Exception as exc:
+            _warn_skip("Sleep", csv_path, exc)
     return total
 
 
@@ -116,7 +136,10 @@ def _ingest_heart_tree(
 
     total = 0
     for csv_path in sorted(root.rglob("*.csv")):
-        total += ingest_file(csv_path, conn, workspace, local_tz)
+        try:
+            total += ingest_file(csv_path, conn, workspace, local_tz)
+        except Exception as exc:
+            _warn_skip("Heart Rate", csv_path, exc)
     return total
 
 
@@ -127,7 +150,8 @@ def _ingest_cpap_nights(
 
     ``root`` may itself be a ``YYYYMMDD/`` directory (one night) or a parent of
     ``YYYYMMDD/`` subdirectories (each a night). A night whose directory has no
-    PLD segment yields ``ingest_night == 0`` and is not counted.
+    PLD segment yields ``ingest_night == 0`` and is not counted. A night whose
+    EDF fails to parse is warned about and skipped rather than aborting the batch.
     """
     from somanex.ingest.cpap import ingest_night
 
@@ -140,7 +164,11 @@ def _ingest_cpap_nights(
 
     count = 0
     for night in nights:
-        sid = ingest_night(night, conn, workspace, local_tz)
+        try:
+            sid = ingest_night(night, conn, workspace, local_tz)
+        except Exception as exc:
+            _warn_skip("CPAP", night, exc)
+            continue
         if sid > 0:
             count += 1
     return count
@@ -196,16 +224,22 @@ def dispatch(path: Path, conn: sqlite3.Connection, workspace: Path, local_tz: Zo
 
         return ingest_file(path, conn, workspace, local_tz)
 
-    # Directory containing CSVs -> Heart Rate (walk recursively).
-    if path.is_dir() and any(path.rglob("*.csv")):
+    # Directory containing CSVs -> Heart Rate (walk recursively). Guard against
+    # a CPAP tree that happens to contain a stray CSV: a recognized CPAP tree
+    # (YYYYMMDD/ dirs with EDF) must still route to CPAP, not Heart.
+    if path.is_dir() and any(path.rglob("*.csv")) and not _looks_like_cpap_tree(path):
         return _ingest_heart_tree(path, conn, workspace, local_tz)
 
     # CPAP (EDF): distinct extension / ``YYYYMMDD/`` directory layout — no
     # collision with the .fit / .csv branches above. A single ``.edf`` file
-    # routes via its parent directory (treated as the night directory); a
-    # directory that looks like a CPAP tree walks its ``YYYYMMDD/`` subdirs.
+    # routes via its parent directory (treated as the night directory; the
+    # parent need not be named YYYYMMDD); a directory that looks like a CPAP
+    # tree walks its ``YYYYMMDD/`` subdirs.
     if path.is_file() and path.suffix.lower() == ".edf":
-        return _ingest_cpap_nights(path.parent, conn, workspace, local_tz)
+        from somanex.ingest.cpap import ingest_night
+
+        sid = ingest_night(path.parent, conn, workspace, local_tz)
+        return 1 if sid > 0 else 0
     if _looks_like_cpap_tree(path):
         return _ingest_cpap_nights(path, conn, workspace, local_tz)
 

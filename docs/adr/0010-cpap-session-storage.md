@@ -134,10 +134,15 @@ by `INSERT … ON CONFLICT(session_date) DO UPDATE` on `cpap_sessions`
 identical in shape to `sleep_session_sources` — records which `source_files`
 contributed to each night, so any overwriting ingest remains traceable.
 
-The provenance rows are fully replaced on each ingest of a given night
-(`DELETE` then `INSERT`) rather than upserted, because the set of source
-files contributing to a night is recomputed wholesale from the current
-`YYYYMMDD/` directory contents.
+The provenance rows use `INSERT … ON CONFLICT(session_id, source_file_id) DO
+NOTHING` rather than `DELETE`-then-`INSERT`: each source-file→night link keeps
+its original `ingested_at` across re-ingests (better traceability), and a file
+that no longer appears in the directory retains its historical link rather than
+being erased. `cpap_session_sources` is therefore an append-only history of
+every file that ever contributed to a night, not strictly the current
+directory's set; downstream `query`/`analyze` consumers must read it
+accordingly. This matches the ADR-0008 (Sleep) implementation, which made the
+same choice for the same reason.
 
 ## Schema (migration `0005_cpap_sessions.sql`)
 
