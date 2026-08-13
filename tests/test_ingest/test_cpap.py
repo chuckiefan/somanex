@@ -309,6 +309,29 @@ def test_ingest_night_idempotent_on_re_run(tmp_path: Path) -> None:
     assert sf_count == 1
 
 
+def test_ingest_night_refreshes_updated_at_on_reingest(tmp_path: Path) -> None:
+    # On re-ingest the DO UPDATE path must refresh updated_at — a SQLite DEFAULT
+    # only applies on INSERT, so the value must be set explicitly in the clause
+    # (matches the sleep precedent). Regression guard for the updated_at fix.
+    workspace = tmp_path / "ws"
+    (workspace / "sources").mkdir(parents=True)
+    conn = connect(workspace)
+    apply_migrations(conn)
+
+    d = _make_date_dir(tmp_path, "20260811")
+    write_synthetic_pld_edf(d / "20260811_222605_PLD.edf", duration_s=3600)
+    ingest_night(d, conn, workspace, ZoneInfo("UTC"))
+    conn.commit()
+
+    # Pin updated_at to a sentinel in the distant past, then re-ingest.
+    conn.execute("UPDATE cpap_sessions SET updated_at = '2000-01-01T00:00:00.000Z'")
+    conn.commit()
+    ingest_night(d, conn, workspace, ZoneInfo("UTC"))  # re-ingest -> DO UPDATE
+    conn.commit()
+    updated = conn.execute("SELECT updated_at FROM cpap_sessions").fetchone()["updated_at"]
+    assert updated != "2000-01-01T00:00:00.000Z"
+
+
 def test_ingest_night_skips_directory_with_no_pld(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     (workspace / "sources").mkdir(parents=True)
